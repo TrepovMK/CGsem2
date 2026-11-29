@@ -163,7 +163,7 @@ LRESULT CALLBACK Window::WindowProc(HWND hWnd, UINT message,
                 DestroyWindow(hWnd);
                 return 0;
             }
-            if (window && window->GetDirectXApp()) {
+            if (!(lParam & (1LL << 30)) && window && window->GetDirectXApp()) {
                 window->GetDirectXApp()->OnKeyDown(wParam);
             }
             break;

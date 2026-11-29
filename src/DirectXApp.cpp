@@ -6,7 +6,11 @@
 #include <d3d12.h>
 #include <d3dcompiler.h>
 #include <dxgi1_6.h>
+#include <exception>
+#include <objbase.h>
+#include <sstream>
 #include <string>
+#include <wincodec.h>
 #include "../h/Parser.h"
 #include "../h/TgaLoader.h"
 #include "../h/d3dUtil.h"
@@ -14,6 +18,7 @@
 #pragma comment(lib, "d3d12.lib")
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "d3dcompiler.lib")
+#pragma comment(lib, "windowscodecs.lib")
 
 using namespace DirectX;
 
@@ -37,6 +42,74 @@ namespace
         barrier.Transition.StateAfter = after;
         barrier.Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
         return barrier;
+    }
+
+    bool LoadPngToRGBA(
+        const std::wstring& filePath,
+        UINT& width,
+        UINT& height,
+        std::vector<uint8_t>& pixels)
+    {
+        static ComPtr<IWICImagingFactory> wicFactory;
+        if (!wicFactory)
+        {
+            HRESULT hr = CoCreateInstance(
+                CLSID_WICImagingFactory2,
+                nullptr,
+                CLSCTX_INPROC_SERVER,
+                IID_PPV_ARGS(&wicFactory));
+            if (FAILED(hr))
+            {
+                hr = CoCreateInstance(
+                    CLSID_WICImagingFactory,
+                    nullptr,
+                    CLSCTX_INPROC_SERVER,
+                    IID_PPV_ARGS(&wicFactory));
+            }
+            if (FAILED(hr))
+            {
+                return false;
+            }
+        }
+
+        ComPtr<IWICBitmapDecoder> decoder;
+        if (FAILED(wicFactory->CreateDecoderFromFilename(
+                filePath.c_str(),
+                nullptr,
+                GENERIC_READ,
+                WICDecodeMetadataCacheOnDemand,
+                &decoder)))
+        {
+            return false;
+        }
+
+        ComPtr<IWICBitmapFrameDecode> frame;
+        if (FAILED(decoder->GetFrame(0, &frame)))
+        {
+            return false;
+        }
+
+        if (FAILED(frame->GetSize(&width, &height)) || width == 0 || height == 0)
+        {
+            return false;
+        }
+
+        ComPtr<IWICFormatConverter> converter;
+        if (FAILED(wicFactory->CreateFormatConverter(&converter)) ||
+            FAILED(converter->Initialize(
+                frame.Get(),
+                GUID_WICPixelFormat32bppRGBA,
+                WICBitmapDitherTypeNone,
+                nullptr,
+                0.0f,
+                WICBitmapPaletteTypeCustom)))
+        {
+            return false;
+        }
+
+        const UINT rowPitch = width * 4u;
+        pixels.resize(static_cast<size_t>(rowPitch) * height);
+        return SUCCEEDED(converter->CopyPixels(nullptr, rowPitch, static_cast<UINT>(pixels.size()), pixels.data()));
     }
 }
 
@@ -163,6 +236,8 @@ void DirectXApp::BuildShaders()
 {
     mvsByteCode = d3dUtil::CompileShader(L"../src/shaders.hlsl", nullptr, "VS", "vs_5_0");
     mpsByteCode = d3dUtil::CompileShader(L"../src/shaders.hlsl", nullptr, "PS", "ps_5_0");
+    mTerrainVSByteCode = d3dUtil::CompileShader(L"../src/terrain.hlsl", nullptr, "VS", "vs_5_0");
+    mTerrainPSByteCode = d3dUtil::CompileShader(L"../src/terrain.hlsl", nullptr, "PS", "ps_5_0");
 }
 
 void DirectXApp::BuildConstantBuffer()
@@ -186,6 +261,11 @@ void DirectXApp::BuildConstantBuffer()
             (i < mSubmeshes.size() && IsCurtainMaterialName(mSubmeshes[i].MaterialName)) ? 0.08f : 0.0f,
             3.5f,
             1.8f);
+        objConstants.mTerrainParams = XMFLOAT4(
+            static_cast<float>(mTerrainViewMode),
+            i < mSubmeshLevels.size() ? static_cast<float>(mSubmeshLevels[i]) : 0.0f,
+            mWireframeMode ? 1.0f : 0.0f,
+            0.0f);
         mObjectCB->CopyData(i, objConstants);
 
         D3D12_CONSTANT_BUFFER_VIEW_DESC cbvDesc = {};
@@ -254,6 +334,97 @@ void DirectXApp::BuildRootSignature()
         IID_PPV_ARGS(&mRootSignature)));
 }
 
+void DirectXApp::BuildTerrainRootSignature()
+{
+    D3D12_DESCRIPTOR_RANGE cbvRange = {};
+    cbvRange.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_CBV;
+    cbvRange.NumDescriptors = 1;
+    cbvRange.BaseShaderRegister = 0;
+    cbvRange.OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+
+    D3D12_DESCRIPTOR_RANGE srvRanges[2] = {};
+    for (UINT i = 0; i < 2; ++i)
+    {
+        srvRanges[i].RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+        srvRanges[i].NumDescriptors = 1;
+        srvRanges[i].BaseShaderRegister = i;
+        srvRanges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
+    }
+
+    D3D12_ROOT_PARAMETER rootParameters[2] = {};
+    rootParameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParameters[0].DescriptorTable.NumDescriptorRanges = 1;
+    rootParameters[0].DescriptorTable.pDescriptorRanges = &cbvRange;
+    rootParameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+
+    rootParameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    rootParameters[1].DescriptorTable.NumDescriptorRanges = 2;
+    rootParameters[1].DescriptorTable.pDescriptorRanges = srvRanges;
+    rootParameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressV = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ShaderRegister = 0;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+
+    D3D12_ROOT_SIGNATURE_DESC rootSigDesc = {};
+    rootSigDesc.NumParameters = 2;
+    rootSigDesc.pParameters = rootParameters;
+    rootSigDesc.NumStaticSamplers = 1;
+    rootSigDesc.pStaticSamplers = &sampler;
+    rootSigDesc.Flags = D3D12_ROOT_SIGNATURE_FLAG_ALLOW_INPUT_ASSEMBLER_INPUT_LAYOUT;
+
+    ComPtr<ID3DBlob> serializedRootSig;
+    ComPtr<ID3DBlob> errorBlob;
+    ThrowIfFailed(D3D12SerializeRootSignature(
+        &rootSigDesc,
+        D3D_ROOT_SIGNATURE_VERSION_1,
+        serializedRootSig.GetAddressOf(),
+        errorBlob.GetAddressOf()));
+
+    ThrowIfFailed(device->CreateRootSignature(
+        0,
+        serializedRootSig->GetBufferPointer(),
+        serializedRootSig->GetBufferSize(),
+        IID_PPV_ARGS(&mTerrainRootSignature)));
+}
+
+void DirectXApp::BuildTerrainPSOs()
+{
+    D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
+    psoDesc.VS = {
+        reinterpret_cast<BYTE*>(mTerrainVSByteCode->GetBufferPointer()),
+        mTerrainVSByteCode->GetBufferSize()
+    };
+    psoDesc.PS = {
+        reinterpret_cast<BYTE*>(mTerrainPSByteCode->GetBufferPointer()),
+        mTerrainPSByteCode->GetBufferSize()
+    };
+    psoDesc.InputLayout = { mInputLayout.data(), static_cast<UINT>(mInputLayout.size()) };
+    psoDesc.pRootSignature = mTerrainRootSignature.Get();
+    psoDesc.RasterizerState = CD3DX12_RASTERIZER_DESC(D3D12_DEFAULT);
+    psoDesc.RasterizerState.CullMode = D3D12_CULL_MODE_NONE;
+    psoDesc.BlendState = CD3DX12_BLEND_DESC(D3D12_DEFAULT);
+    psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
+    psoDesc.SampleMask = UINT_MAX;
+    psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
+    psoDesc.NumRenderTargets = 3;
+    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    psoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
+    psoDesc.RTVFormats[2] = DXGI_FORMAT_R32_FLOAT;
+    psoDesc.DSVFormat = mDepthStencilFormat;
+    psoDesc.SampleDesc.Count = 1;
+
+    ThrowIfFailed(device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&mTerrainPSO)));
+
+    psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_WIREFRAME;
+    ThrowIfFailed(device->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&mTerrainWireframePSO)));
+}
+
 void DirectXApp::BuildPSO()
 {
     D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc = {};
@@ -315,6 +486,10 @@ void DirectXApp::BuildWireframePSO()
 void DirectXApp::BuildObj(const std::string& path)
 {
     mSubmeshes.clear();
+    mSubmeshLevels.clear();
+    mSponzaDrawList.clear();
+    mTerrainDrawList.clear();
+    mShadowDrawList.clear();
 
     std::vector<Vertex> vertices;
     std::vector<uint32_t> indices;
@@ -323,6 +498,53 @@ void DirectXApp::BuildObj(const std::string& path)
         MessageBoxA(nullptr, "Failed to load OBJ", "Error", MB_OK);
         return;
     }
+
+    mSponzaSubmeshCount = static_cast<UINT>(mSubmeshes.size());
+    for (UINT i = 0; i < mSponzaSubmeshCount; ++i)
+    {
+        mSponzaDrawList.push_back(i);
+    }
+
+    // Ландшафт добавляется в те же буферы, что и Sponza, чтобы использовать
+    // существующий проход геометрии и общий набор констант.
+    std::vector<Vertex> terrainVertices;
+    std::vector<uint32_t> terrainIndices;
+    std::vector<Submesh> terrainSubmeshes;
+    try
+    {
+        mTerrain.Load("../assets/terrain", terrainVertices, terrainIndices, terrainSubmeshes);
+    }
+    catch (const std::exception& error)
+    {
+        MessageBoxA(nullptr, error.what(), "Terrain load failed", MB_OK);
+        return;
+    }
+
+    const uint32_t vertexBase = static_cast<uint32_t>(vertices.size());
+    const uint32_t indexBase = static_cast<uint32_t>(indices.size());
+    vertices.insert(vertices.end(), terrainVertices.begin(), terrainVertices.end());
+    indices.reserve(indices.size() + terrainIndices.size());
+    for (uint32_t index : terrainIndices)
+    {
+        indices.push_back(index + vertexBase);
+    }
+
+    mTerrainSubmeshOffset = static_cast<UINT>(mSubmeshes.size());
+    for (Submesh submesh : terrainSubmeshes)
+    {
+        submesh.IndexStart += indexBase;
+        mSubmeshes.push_back(submesh);
+    }
+
+    mSubmeshLevels.resize(mSubmeshes.size(), 0);
+    for (UINT i = 0; i < terrainSubmeshes.size(); ++i)
+    {
+        mSubmeshLevels[mTerrainSubmeshOffset + i] =
+            static_cast<uint8_t>(mTerrain.Nodes()[i].level);
+    }
+
+    // Для теней отправляем самые подробные листья без родительских сеток.
+    mTerrainShadowSubmeshes = mTerrain.Select(BoundingFrustum(), XMFLOAT3(), false, false);
 
     mIndexCount = static_cast<UINT>(indices.size());
     const UINT vbByteSize = static_cast<UINT>(vertices.size() * sizeof(Vertex));
@@ -381,19 +603,6 @@ void DirectXApp::Shutdown()
 {
     FlushCommandQueue();
 
-    mParticleSimCB.reset();
-    mParticleRenderCB.reset();
-    mParticleCounterReadback.Reset();
-    mParticleCounterResetUpload.Reset();
-    for (auto& buf : mParticleBuffers)
-    {
-        buf.Reset();
-    }
-    for (auto& counter : mParticleCounters)
-    {
-        counter.Reset();
-    }
-
     mShadowMap.Reset();
     mShadowDsvHeap.Reset();
     mShadowCB.reset();
@@ -409,6 +618,10 @@ void DirectXApp::Shutdown()
     mPSO.Reset();
     mWireframePSO.Reset();
     mRootSignature.Reset();
+    mTerrainPSO.Reset();
+    mTerrainWireframePSO.Reset();
+    mTerrainRootSignature.Reset();
+    mTerrainNormalTexture.Reset();
 
     for (int i = 0; i < SwapChainBufferCount; ++i)
     {
@@ -659,6 +872,9 @@ void DirectXApp::SetViewportAndScissor()
 
 bool DirectXApp::Initialize()
 {
+    // WIC используется для чтения PNG-карт ландшафта.
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
 #if defined(_DEBUG)
     {
         ComPtr<ID3D12Debug> debugController;
@@ -716,10 +932,58 @@ bool DirectXApp::Initialize()
         mMaterials.push_back(mat);
     }
 
+    // Материал ландшафта: albedo и мировые нормали. Два SRV идут подряд,
+    // поэтому terrain-root-signature читает их одной таблицей t0/t1.
+    {
+        Material terrainMat;
+        terrainMat.Name = "terrain";
+        terrainMat.SrvHeapIndex = srvIndex;
+
+        UINT albedoWidth = 0;
+        UINT albedoHeight = 0;
+        std::vector<uint8_t> albedoPixels;
+        if (!LoadPngToRGBA(L"../assets/terrain/maps/Albedo_Out.png", albedoWidth, albedoHeight, albedoPixels))
+        {
+            MessageBoxA(nullptr, "Failed to load terrain albedo", "Error", MB_OK);
+            return false;
+        }
+        CreateTextureFromPixels(albedoWidth, albedoHeight, albedoPixels.data(),
+                                albedoWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, terrainMat.DiffuseTexture);
+
+        UINT normalWidth = 0;
+        UINT normalHeight = 0;
+        std::vector<uint8_t> normalPixels;
+        if (!LoadPngToRGBA(L"../assets/terrain/maps/Normals_Out.png", normalWidth, normalHeight, normalPixels))
+        {
+            MessageBoxA(nullptr, "Failed to load terrain normals", "Error", MB_OK);
+            return false;
+        }
+        CreateTextureFromPixels(normalWidth, normalHeight, normalPixels.data(),
+                                normalWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, mTerrainNormalTexture);
+
+        D3D12_SHADER_RESOURCE_VIEW_DESC terrainSrvDesc = {};
+        terrainSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        terrainSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        terrainSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        terrainSrvDesc.Texture2D.MipLevels = 1;
+
+        D3D12_CPU_DESCRIPTOR_HANDLE terrainSrvHandle = mCbvHeap->GetCPUDescriptorHandleForHeapStart();
+        terrainSrvHandle.ptr += (materialSrvOffset + terrainMat.SrvHeapIndex) * mCbvSrvUavDescriptorSize;
+        device->CreateShaderResourceView(terrainMat.DiffuseTexture.Get(), &terrainSrvDesc, terrainSrvHandle);
+
+        terrainSrvHandle.ptr += mCbvSrvUavDescriptorSize;
+        device->CreateShaderResourceView(mTerrainNormalTexture.Get(), &terrainSrvDesc, terrainSrvHandle);
+
+        mMaterials.push_back(terrainMat);
+        srvIndex += 2;
+    }
+
     BuildRootSignature();
+    BuildTerrainRootSignature();
     BuildShaders();
     BuildPSO();
     BuildWireframePSO();
+    BuildTerrainPSOs();
     BuildConstantBuffer();
 
     mCameraCB = std::make_unique<UploadBuffer<CameraConstants>>(device.Get(), 1, true);
@@ -764,15 +1028,11 @@ bool DirectXApp::Initialize()
 
     CreateShadowResources();
 
-    mParticleSimCB = std::make_unique<UploadBuffer<ParticleSimConstants>>(device.Get(), 1, true);
-    mParticleRenderCB = std::make_unique<UploadBuffer<ParticleRenderConstants>>(device.Get(), 1, true);
-    InitializeParticleResources();
-    CreateParticleDescriptors();
-    ResetParticles();
-
     XMMATRIX P = XMMatrixPerspectiveFovLH(0.25f * XM_PI,
-        static_cast<float>(mClientWidth) / static_cast<float>(mClientHeight), 1.0f, 200.0f);
+        static_cast<float>(mClientWidth) / static_cast<float>(mClientHeight), 0.1f, 1500.0f);
     XMStoreFloat4x4(&mProj, P);
+
+    SetScene(0);
 
     mTimer.Reset();
     return true;
@@ -781,6 +1041,77 @@ bool DirectXApp::Initialize()
 bool DirectXApp::InitializeApp()
 {
     return Initialize();
+}
+
+void DirectXApp::SetScene(int scene)
+{
+    mCurrentScene = scene;
+    mUVOffsetU = 0.0f;
+    mUVOffsetV = 0.0f;
+
+    if (scene == 0)
+    {
+        mEyePos = XMFLOAT3(0.0f, 130.0f, -300.0f);
+        mYaw = XM_PIDIV2;
+        mPitch = -0.28f;
+    }
+    else
+    {
+        mEyePos = XMFLOAT3(0.0f, 200.0f, -700.0f);
+        mYaw = XM_PIDIV2;
+        mPitch = -0.10f;
+    }
+}
+
+void DirectXApp::UpdateTerrainDrawLists(const DirectX::BoundingFrustum& frustum)
+{
+    mTerrainDrawList.clear();
+    mShadowDrawList.clear();
+    mLastDrawnTerrainTiles = 0;
+    mLastTerrainTriangles = 0;
+    mLastCulledTerrainNodes = 0;
+    mTerrainLevelCounts = {};
+
+    if (mCurrentScene == 0)
+    {
+        const std::vector<unsigned int> visible =
+            mTerrain.Select(frustum, mEyePos, mFrustumCullingEnabled, mTerrainLodEnabled);
+
+        mLastCulledTerrainNodes = mTerrain.Culled();
+        mLastDrawnTerrainTiles = static_cast<UINT>(visible.size());
+
+        for (unsigned int local : visible)
+        {
+            const UINT global = mTerrainSubmeshOffset + local;
+            mTerrainDrawList.push_back(global);
+
+            if (local < mTerrain.Nodes().size())
+            {
+                const UINT level = mTerrain.Nodes()[local].level;
+                if (level < mTerrainLevelCounts.size())
+                {
+                    ++mTerrainLevelCounts[level];
+                }
+            }
+
+            if (global < mSubmeshes.size())
+            {
+                mLastTerrainTriangles += mSubmeshes[global].IndexCount / 3;
+            }
+        }
+
+        for (unsigned int local : mTerrainShadowSubmeshes)
+        {
+            mShadowDrawList.push_back(mTerrainSubmeshOffset + local);
+        }
+    }
+    else
+    {
+        for (uint32_t index : mSponzaDrawList)
+        {
+            mShadowDrawList.push_back(index);
+        }
+    }
 }
 
 ID3D12Resource* DirectXApp::CurrentBackBuffer() const
@@ -801,11 +1132,6 @@ void DirectXApp::OnResize()
 
 void DirectXApp::OnKeyDown(WPARAM wParam)
 {
-    if (GetActiveWindow() != window.GetHwnd())
-    {
-        return;
-    }
-
     if (wParam == 'T')
     {
         mAnimateTextures = !mAnimateTextures;
@@ -819,13 +1145,37 @@ void DirectXApp::OnKeyDown(WPARAM wParam)
         mUVOffsetV = 0.0f;
     }
 
-    if (wParam == 'P')
+    if (wParam == VK_NUMPAD1 || wParam == VK_NUMPAD2)
     {
-        mParticlesEnabled = !mParticlesEnabled;
-        if (!mParticlesEnabled)
-        {
-            ResetParticles();
-        }
+        SetScene(0);
+    }
+    if (wParam == VK_NUMPAD3)
+    {
+        SetScene(1);
+    }
+
+    if (wParam == '3')
+    {
+        mTerrainViewMode = 0;
+        mWireframeMode = false;
+    }
+    if (wParam == '4')
+    {
+        mTerrainViewMode = 1;
+        mWireframeMode = false;
+    }
+    if (wParam == '5')
+    {
+        mWireframeMode = !mWireframeMode;
+        mTerrainViewMode = mWireframeMode ? 2 : 0;
+    }
+    if (wParam == '8')
+    {
+        mFrustumCullingEnabled = !mFrustumCullingEnabled;
+    }
+    if (wParam == '9')
+    {
+        mTerrainLodEnabled = !mTerrainLodEnabled;
     }
 }
 
@@ -868,13 +1218,31 @@ void DirectXApp::CalculateFrameStats()
         float fps = static_cast<float>(mFrameCount);
         float mspf = 1000.0f / fps;
 
-        std::wstring windowText = mMainWndCaption;
-        windowText += L" FPS: " + std::to_wstring(fps);
-        windowText += L" MSPF: " + std::to_wstring(mspf);
-        windowText += L" | P: Particles ";
-        windowText += (mParticlesEnabled ? L"ON (" : L"OFF (");
-        windowText += std::to_wstring(mParticleAliveCount) + L")";
-        SetWindowText(window.GetHandle(), windowText.c_str());
+        std::wostringstream windowText;
+        windowText << mMainWndCaption << L" FPS " << static_cast<int>(fps)
+                   << L" MSPF " << static_cast<int>(mspf);
+
+        if (mCurrentScene == 0)
+        {
+            windowText << L" | Terrain | Patches " << mLastDrawnTerrainTiles
+                       << L" | Culled " << mLastCulledTerrainNodes
+                       << L" | LOD " << (mTerrainLodEnabled ? L"ON" : L"OFF")
+                       << L" | Levels ";
+            for (UINT count : mTerrainLevelCounts)
+            {
+                windowText << count << L" ";
+            }
+            windowText << L"| Culling " << (mFrustumCullingEnabled ? L"ON" : L"OFF")
+                       << L" | Tris " << mLastTerrainTriangles;
+        }
+        else
+        {
+            windowText << L" | Sponza";
+        }
+
+        windowText << L" | 3:Material 4:Normals 5:Wire 8:Culling 9:LOD"
+                   << L" | Num1:Terrain Num3:Sponza";
+        SetWindowTextW(window.GetHandle(), windowText.str().c_str());
 
         mFrameCount = 0;
         mTimeElapsed += 1.0f;
@@ -921,10 +1289,17 @@ void DirectXApp::Update(const Timer& gt)
         XM_PIDIV4,
         static_cast<float>(mClientWidth) / static_cast<float>(mClientHeight),
         0.1f,
-        200.0f);
+        1500.0f);
 
     XMStoreFloat4x4(&mView, view);
     XMStoreFloat4x4(&mProj, proj);
+
+    // Отсечение и выбор LOD выполняются до записи констант объектов.
+    BoundingFrustum cameraFrustum;
+    BoundingFrustum::CreateFromMatrix(cameraFrustum, proj);
+    BoundingFrustum worldFrustum;
+    cameraFrustum.Transform(worldFrustum, XMMatrixInverse(nullptr, view));
+    UpdateTerrainDrawLists(worldFrustum);
 
     CameraConstants camConstants;
     XMMATRIX invViewProj = XMMatrixInverse(nullptr, view * proj);
@@ -940,11 +1315,6 @@ void DirectXApp::Update(const Timer& gt)
         if (mUVOffsetU > 1.0f) mUVOffsetU -= 1.0f;
         if (mUVOffsetV > 1.0f) mUVOffsetV -= 1.0f;
     }
-
-    if (GetAsyncKeyState('1') & 0x8000) mUVScaleU += dt * 2.0f;
-    if (GetAsyncKeyState('2') & 0x8000) mUVScaleU -= dt * 2.0f;
-    if (GetAsyncKeyState('3') & 0x8000) mUVScaleV += dt * 2.0f;
-    if (GetAsyncKeyState('4') & 0x8000) mUVScaleV -= dt * 2.0f;
 
     mUVScaleU = (std::max)(0.1f, mUVScaleU);
     mUVScaleV = (std::max)(0.1f, mUVScaleV);
@@ -963,19 +1333,16 @@ void DirectXApp::Update(const Timer& gt)
             IsCurtainMaterialName(mSubmeshes[i].MaterialName) ? 0.08f : 0.0f,
             3.5f,
             1.8f);
+        objConstants.mTerrainParams = XMFLOAT4(
+            static_cast<float>(mTerrainViewMode),
+            i < mSubmeshLevels.size() ? static_cast<float>(mSubmeshLevels[i]) : 0.0f,
+            mWireframeMode ? 1.0f : 0.0f,
+            0.0f);
         mObjectCB->CopyData(i, objConstants);
     }
 
     // Нелинейные сплиты каскадов + матрицы света для CSM.
     UpdateCascades();
-
-    // Константы пост-эффектов (размер цели, время, силы Chromatic/Vignette).
-    if (mRenderingSystem)
-    {
-        mRenderingSystem->UpdatePostConstants(gt.TotalTime());
-    }
-
-    UpdateParticles(dt, gt.TotalTime());
 }
 
 void DirectXApp::Draw(const Timer& gt)
@@ -988,13 +1355,31 @@ void DirectXApp::Draw(const Timer& gt)
     // Проход глубины по каскадам (CSM) перед геометрией.
     RenderShadowMaps();
 
+    ID3D12PipelineState* geometryPSO = nullptr;
+    ID3D12RootSignature* geometryRootSignature = nullptr;
+    const std::vector<uint32_t>* drawList = nullptr;
+
+    if (mCurrentScene == 0)
+    {
+        geometryPSO = mWireframeMode ? mTerrainWireframePSO.Get() : mTerrainPSO.Get();
+        geometryRootSignature = mTerrainRootSignature.Get();
+        drawList = &mTerrainDrawList;
+    }
+    else
+    {
+        geometryPSO = mWireframeMode ? mWireframePSO.Get() : mPSO.Get();
+        geometryRootSignature = mRootSignature.Get();
+        drawList = &mSponzaDrawList;
+    }
+
     mRenderingSystem->GeometryPass(
-        mPSO.Get(),
-        mRootSignature.Get(),
+        geometryPSO,
+        geometryRootSignature,
         mCbvHeap.Get(),
         mCbvSrvUavDescriptorSize,
         GetMaterialSrvOffset(),
         mSubmeshes,
+        *drawList,
         mMaterials,
         mVertexBufferView,
         mIndexBufferView,
@@ -1002,21 +1387,6 @@ void DirectXApp::Draw(const Timer& gt)
         DepthStencilView(),
         mScreenViewport,
         mScissorRect);
-
-    // Симуляция частиц в Compute шейдере (отдельный список, свой flush).
-    ExecuteParticleSimulation();
-
-    D3D12_GPU_DESCRIPTOR_HANDLE particleSrv = {};
-    D3D12_GPU_VIRTUAL_ADDRESS particleRenderCBAddr = 0;
-    UINT particleDrawCount = 0;
-    ID3D12DescriptorHeap* particleHeap = nullptr;
-    if (ShouldDrawParticles() && mParticleRenderCB)
-    {
-        particleSrv = GetParticleDrawSrv();
-        particleRenderCBAddr = mParticleRenderCB->Resource()->GetGPUVirtualAddress();
-        particleDrawCount = mParticleAliveCount;
-        particleHeap = mCbvHeap.Get();
-    }
 
     mRenderingSystem->LightingPass(
         CurrentBackBuffer(),
@@ -1028,15 +1398,7 @@ void DirectXApp::Draw(const Timer& gt)
         mCurrBackBuffer,
         mSwapChain.Get(),
         mCameraCB.get(),
-        mShadowCB.get(),
-        0.1f,
-        200.0f,
-        mDepthStencilBuffer.Get(),
-        DepthStencilView(),
-        particleHeap,
-        particleSrv,
-        particleRenderCBAddr,
-        particleDrawCount);
+        mShadowCB.get());
 
     FlushCommandQueue();
 }
@@ -1131,7 +1493,7 @@ void DirectXApp::UpdateCascades()
     }
 
     const float nearZ = 0.1f;
-    const float farZ = 200.0f;
+    const float farZ = 1500.0f;
     // Нелинейное распределение: lambda=1 чисто логарифмическое, 0 равномерное.
     const float lambda = 0.75f;
     const float clipRange = farZ - nearZ;
@@ -1269,18 +1631,27 @@ void DirectXApp::RenderShadowMaps()
         const XMMATRIX cascadeViewProj = XMMatrixTranspose(XMLoadFloat4x4(&mCascadeViewProj[cascade]));
         const UINT shadowBase = objectCount * (cascade + 1u);
 
-        for (UINT i = 0; i < mSubmeshes.size(); ++i)
+        UINT drawPosition = 0;
+        for (uint32_t submeshIndex : mShadowDrawList)
         {
+            if (submeshIndex >= mSubmeshes.size())
+            {
+                continue;
+            }
+
+            const Submesh& submesh = mSubmeshes[submeshIndex];
             ObjectConstants obj;
             XMStoreFloat4x4(&obj.mWorld, XMMatrixTranspose(world));
             XMStoreFloat4x4(&obj.mWorldViewProj, XMMatrixTranspose(world * cascadeViewProj));
             obj.mUVTransform = XMFLOAT4(1.0f, 1.0f, 0.0f, 0.0f);
             obj.mCurtainParams = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
-            const UINT shadowIndex = shadowBase + i;
+            obj.mTerrainParams = XMFLOAT4(0.0f, 0.0f, 0.0f, 0.0f);
+            const UINT shadowIndex = shadowBase + drawPosition;
             mObjectCB->CopyData(shadowIndex, obj);
 
             mCommandList->SetGraphicsRootConstantBufferView(0, baseAddr + static_cast<UINT64>(shadowIndex) * elementSize);
-            mCommandList->DrawIndexedInstanced(mSubmeshes[i].IndexCount, 1, mSubmeshes[i].IndexStart, 0, 0);
+            mCommandList->DrawIndexedInstanced(submesh.IndexCount, 1, submesh.IndexStart, 0, 0);
+            ++drawPosition;
         }
     }
 
@@ -1297,37 +1668,21 @@ void DirectXApp::RenderShadowMaps()
     FlushCommandQueue();
 }
 
-void DirectXApp::CreateTextureFromTGA(
-    const std::string& path,
+void DirectXApp::CreateTextureFromPixels(
+    UINT width,
+    UINT height,
+    const uint8_t* pixels,
+    UINT sourceRowPitch,
+    DXGI_FORMAT format,
     Microsoft::WRL::ComPtr<ID3D12Resource>& texture)
 {
-    TgaImage image;
-    if (!LoadTGA(path, image))
-    {
-        throw std::runtime_error("Failed to load TGA: " + path);
-    }
-
-    UINT pixelSize = static_cast<UINT>(image.data.size() / (image.width * image.height));
-    if (pixelSize == 3)
-    {
-        std::vector<uint8_t> converted(image.width * image.height * 4);
-        for (UINT i = 0; i < image.width * image.height; ++i)
-        {
-            converted[i * 4 + 0] = image.data[i * 3 + 0];
-            converted[i * 4 + 1] = image.data[i * 3 + 1];
-            converted[i * 4 + 2] = image.data[i * 3 + 2];
-            converted[i * 4 + 3] = 255;
-        }
-        image.data = std::move(converted);
-    }
-
     D3D12_RESOURCE_DESC texDesc = {};
     texDesc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
-    texDesc.Width = image.width;
-    texDesc.Height = image.height;
+    texDesc.Width = width;
+    texDesc.Height = height;
     texDesc.DepthOrArraySize = 1;
     texDesc.MipLevels = 1;
-    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.Format = format;
     texDesc.SampleDesc.Count = 1;
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 
@@ -1342,8 +1697,11 @@ void DirectXApp::CreateTextureFromTGA(
         nullptr,
         IID_PPV_ARGS(&texture)));
 
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint = {};
+    UINT rowCount = 0;
+    UINT64 rowSizeInBytes = 0;
     UINT64 uploadSize = 0;
-    device->GetCopyableFootprints(&texDesc, 0, 1, 0, nullptr, nullptr, nullptr, &uploadSize);
+    device->GetCopyableFootprints(&texDesc, 0, 1, 0, &footprint, &rowCount, &rowSizeInBytes, &uploadSize);
 
     D3D12_HEAP_PROPERTIES uploadHeap = {};
     uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
@@ -1368,12 +1726,11 @@ void DirectXApp::CreateTextureFromTGA(
 
     void* mapped = nullptr;
     uploadBuffer->Map(0, nullptr, &mapped);
-    BYTE* dest = reinterpret_cast<BYTE*>(mapped);
-    BYTE* srcData = image.data.data();
-    UINT rowPitch = (image.width * 4 + 255) & ~255;
-    for (UINT y = 0; y < image.height; ++y)
+    BYTE* dest = reinterpret_cast<BYTE*>(mapped) + footprint.Offset;
+    const UINT copyBytes = width * 4;
+    for (UINT y = 0; y < height; ++y)
     {
-        memcpy(dest + y * rowPitch, srcData + y * image.width * 4, image.width * 4);
+        memcpy(dest + y * footprint.Footprint.RowPitch, pixels + y * sourceRowPitch, copyBytes);
     }
     uploadBuffer->Unmap(0, nullptr);
 
@@ -1385,7 +1742,7 @@ void DirectXApp::CreateTextureFromTGA(
     D3D12_TEXTURE_COPY_LOCATION src = {};
     src.pResource = uploadBuffer.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    device->GetCopyableFootprints(&texDesc, 0, 1, 0, &src.PlacedFootprint, nullptr, nullptr, nullptr);
+    src.PlacedFootprint = footprint;
 
     ThrowIfFailed(mDirectCmdListAlloc->Reset());
     ThrowIfFailed(mCommandList->Reset(mDirectCmdListAlloc.Get(), nullptr));
@@ -1403,394 +1760,37 @@ void DirectXApp::CreateTextureFromTGA(
     FlushCommandQueue();
 }
 
-void DirectXApp::InitializeParticleResources()
+void DirectXApp::CreateTextureFromTGA(
+    const std::string& path,
+    Microsoft::WRL::ComPtr<ID3D12Resource>& texture)
 {
-    static_assert(sizeof(ParticleGpu) == 64, "ParticleGpu must be 64 bytes (HLSL layout).");
-
-    const UINT64 particleBufferBytes = static_cast<UINT64>(kMaxParticles) * sizeof(ParticleGpu);
-    constexpr UINT64 counterBytes = 4096;
-
-    D3D12_HEAP_PROPERTIES defaultHeap = {};
-    defaultHeap.Type = D3D12_HEAP_TYPE_DEFAULT;
-
-    for (UINT i = 0; i < 2; ++i)
+    TgaImage image;
+    if (!LoadTGA(path, image))
     {
-        D3D12_RESOURCE_DESC particleDesc = {};
-        particleDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        particleDesc.Width = particleBufferBytes;
-        particleDesc.Height = 1;
-        particleDesc.DepthOrArraySize = 1;
-        particleDesc.MipLevels = 1;
-        particleDesc.Format = DXGI_FORMAT_UNKNOWN;
-        particleDesc.SampleDesc.Count = 1;
-        particleDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        particleDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-        ThrowIfFailed(device->CreateCommittedResource(
-            &defaultHeap,
-            D3D12_HEAP_FLAG_NONE,
-            &particleDesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(&mParticleBuffers[i])));
-
-        D3D12_RESOURCE_DESC counterDesc = {};
-        counterDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-        counterDesc.Width = counterBytes;
-        counterDesc.Height = 1;
-        counterDesc.DepthOrArraySize = 1;
-        counterDesc.MipLevels = 1;
-        counterDesc.Format = DXGI_FORMAT_UNKNOWN;
-        counterDesc.SampleDesc.Count = 1;
-        counterDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-        counterDesc.Flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
-
-        ThrowIfFailed(device->CreateCommittedResource(
-            &defaultHeap,
-            D3D12_HEAP_FLAG_NONE,
-            &counterDesc,
-            D3D12_RESOURCE_STATE_COMMON,
-            nullptr,
-            IID_PPV_ARGS(&mParticleCounters[i])));
+        throw std::runtime_error("Failed to load TGA: " + path);
     }
 
-    D3D12_HEAP_PROPERTIES uploadHeap = {};
-    uploadHeap.Type = D3D12_HEAP_TYPE_UPLOAD;
-
-    D3D12_RESOURCE_DESC resetDesc = {};
-    resetDesc.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
-    resetDesc.Width = counterBytes;
-    resetDesc.Height = 1;
-    resetDesc.DepthOrArraySize = 1;
-    resetDesc.MipLevels = 1;
-    resetDesc.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
-    resetDesc.SampleDesc.Count = 1;
-
-    ThrowIfFailed(device->CreateCommittedResource(
-        &uploadHeap,
-        D3D12_HEAP_FLAG_NONE,
-        &resetDesc,
-        D3D12_RESOURCE_STATE_GENERIC_READ,
-        nullptr,
-        IID_PPV_ARGS(&mParticleCounterResetUpload)));
-
-    void* mapped = nullptr;
-    D3D12_RANGE readRange = { 0, 0 };
-    ThrowIfFailed(mParticleCounterResetUpload->Map(0, &readRange, &mapped));
-    memset(mapped, 0, static_cast<size_t>(counterBytes));
-    D3D12_RANGE writeRange = { 0, sizeof(UINT) };
-    mParticleCounterResetUpload->Unmap(0, &writeRange);
-
-    D3D12_HEAP_PROPERTIES readbackHeap = {};
-    readbackHeap.Type = D3D12_HEAP_TYPE_READBACK;
-
-    ThrowIfFailed(device->CreateCommittedResource(
-        &readbackHeap,
-        D3D12_HEAP_FLAG_NONE,
-        &resetDesc,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-        nullptr,
-        IID_PPV_ARGS(&mParticleCounterReadback)));
-
-    mParticleSourceIndexA = true;
-    mParticleAliveCount = 0;
-    mParticleSpawnCount = 0;
-    mParticleSpawnAccumulator = 0.0f;
-    mParticleBufferStates = { D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON };
-    mParticleCounterStates = { D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COMMON };
-}
-
-void DirectXApp::CreateParticleDescriptors()
-{
-    if (!mCbvHeap || !mParticleBuffers[0] || !mParticleBuffers[1] ||
-        !mParticleCounters[0] || !mParticleCounters[1])
+    const UINT pixelSize = static_cast<UINT>(image.data.size() / (image.width * image.height));
+    if (pixelSize == 3)
     {
-        return;
+        std::vector<uint8_t> converted(image.width * image.height * 4);
+        for (UINT i = 0; i < image.width * image.height; ++i)
+        {
+            converted[i * 4 + 0] = image.data[i * 3 + 0];
+            converted[i * 4 + 1] = image.data[i * 3 + 1];
+            converted[i * 4 + 2] = image.data[i * 3 + 2];
+            converted[i * 4 + 3] = 255;
+        }
+        image.data = std::move(converted);
     }
 
-    const UINT base = GetMaterialSrvOffset() + static_cast<UINT>(mMaterials.size());
-    if (base + 4 > 1024)
-    {
-        return;
-    }
-
-    mParticleSrvIndex = base;
-    mParticleUavStartIndex = base + 2;
-
-    D3D12_CPU_DESCRIPTOR_HANDLE cpuHandle = mCbvHeap->GetCPUDescriptorHandleForHeapStart();
-    cpuHandle.ptr += static_cast<SIZE_T>(mParticleSrvIndex) * mCbvSrvUavDescriptorSize;
-
-    D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
-    srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-    srvDesc.Format = DXGI_FORMAT_UNKNOWN;
-    srvDesc.ViewDimension = D3D12_SRV_DIMENSION_BUFFER;
-    srvDesc.Buffer.FirstElement = 0;
-    srvDesc.Buffer.NumElements = kMaxParticles;
-    srvDesc.Buffer.StructureByteStride = sizeof(ParticleGpu);
-    srvDesc.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
-
-    for (UINT i = 0; i < 2; ++i)
-    {
-        device->CreateShaderResourceView(mParticleBuffers[i].Get(), &srvDesc, cpuHandle);
-        cpuHandle.ptr += mCbvSrvUavDescriptorSize;
-    }
-
-    D3D12_UNORDERED_ACCESS_VIEW_DESC uavDesc = {};
-    uavDesc.Format = DXGI_FORMAT_UNKNOWN;
-    uavDesc.ViewDimension = D3D12_UAV_DIMENSION_BUFFER;
-    uavDesc.Buffer.FirstElement = 0;
-    uavDesc.Buffer.NumElements = kMaxParticles;
-    uavDesc.Buffer.StructureByteStride = sizeof(ParticleGpu);
-    uavDesc.Buffer.CounterOffsetInBytes = 0;
-    uavDesc.Buffer.Flags = D3D12_BUFFER_UAV_FLAG_NONE;
-
-    for (UINT i = 0; i < 2; ++i)
-    {
-        device->CreateUnorderedAccessView(
-            mParticleBuffers[i].Get(),
-            mParticleCounters[i].Get(),
-            &uavDesc,
-            cpuHandle);
-        cpuHandle.ptr += mCbvSrvUavDescriptorSize;
-    }
-}
-
-void DirectXApp::ResetParticles()
-{
-    mParticleSourceIndexA = true;
-    mParticleAliveCount = 0;
-    mParticleSpawnCount = 0;
-    mParticleSpawnAccumulator = 0.0f;
-}
-
-void DirectXApp::UpdateParticleCounterFromReadback()
-{
-    if (!mParticleCounterReadback)
-    {
-        return;
-    }
-
-    void* mapped = nullptr;
-    D3D12_RANGE readRange = { 0, sizeof(UINT) };
-    if (SUCCEEDED(mParticleCounterReadback->Map(0, &readRange, &mapped)) && mapped)
-    {
-        const UINT count = *reinterpret_cast<const UINT*>(mapped);
-        mParticleAliveCount = (std::min)(count, static_cast<UINT>(kMaxParticles));
-        D3D12_RANGE writeRange = { 0, 0 };
-        mParticleCounterReadback->Unmap(0, &writeRange);
-    }
-}
-
-void DirectXApp::UpdateParticles(float dt, float totalTime)
-{
-    mParticleSpawnCount = 0;
-    if (!mParticleSimCB || !mParticleRenderCB || !mParticlesEnabled)
-    {
-        return;
-    }
-
-    UpdateParticleCounterFromReadback();
-
-    constexpr float kSpawnRate = 260.0f;
-    const float simDt = (std::min)(dt, 0.1f);
-    mParticleSpawnAccumulator += simDt * kSpawnRate;
-    mParticleSpawnCount = static_cast<UINT>(mParticleSpawnAccumulator);
-    mParticleSpawnAccumulator -= static_cast<float>(mParticleSpawnCount);
-
-    if (mParticleAliveCount >= kMaxParticles)
-    {
-        mParticleSpawnCount = 0;
-    }
-    else
-    {
-        const UINT freeCount = kMaxParticles - mParticleAliveCount;
-        mParticleSpawnCount = (std::min)(mParticleSpawnCount, freeCount);
-    }
-
-    ParticleSimConstants sim = {};
-    sim.Dt = simDt;
-    sim.TotalTime = totalTime;
-    sim.AliveCount = mParticleAliveCount;
-    sim.SpawnCount = mParticleSpawnCount;
-    sim.EmitterPos = XMFLOAT3(0.0f, 5.0f, 0.0f);
-    sim.BaseSize = 0.18f;
-    sim.EmitterVelocity = XMFLOAT3(0.0f, 0.0f, 0.0f);
-    sim.Gravity = 9.8f;
-    sim.LifeMin = 2.0f;
-    sim.LifeMax = 4.0f;
-    sim.SpeedMin = 2.0f;
-    sim.SpeedMax = 5.0f;
-    sim.MaxParticles = kMaxParticles;
-    sim.CollisionCenter = XMFLOAT3(0.0f, 0.0f, 0.0f);
-    sim.CollisionRadius = 0.0f;
-    sim.Restitution = 0.5f;
-    mParticleSimCB->CopyData(0, sim);
-
-    // Базис камеры для билбордов + ViewProj для геометрического шейдера.
-    const XMVECTOR forward = XMVector3Normalize(XMVectorSet(
-        cosf(mPitch) * cosf(mYaw),
-        sinf(mPitch),
-        cosf(mPitch) * sinf(mYaw),
-        0.0f));
-    const XMVECTOR worldUp = XMVectorSet(0.0f, 1.0f, 0.0f, 0.0f);
-    XMVECTOR right = XMVector3Normalize(XMVector3Cross(worldUp, forward));
-    XMVECTOR up = XMVector3Normalize(XMVector3Cross(forward, right));
-
-    ParticleRenderConstants render = {};
-    const XMMATRIX view = XMLoadFloat4x4(&mView);
-    const XMMATRIX proj = XMLoadFloat4x4(&mProj);
-    XMStoreFloat4x4(&render.ViewProj, XMMatrixTranspose(view * proj));
-    XMStoreFloat3(&render.CameraRight, right);
-    XMStoreFloat3(&render.CameraUp, up);
-    render.RenderSizeScale = 1.0f;
-    render.AlphaDiscard = 0.5f;
-    mParticleRenderCB->CopyData(0, render);
-}
-
-void DirectXApp::TransitionParticleResource(
-    ID3D12GraphicsCommandList* cmdList,
-    ID3D12Resource* resource,
-    D3D12_RESOURCE_STATES& currentState,
-    D3D12_RESOURCE_STATES targetState)
-{
-    if (!cmdList || !resource || currentState == targetState)
-    {
-        return;
-    }
-
-    D3D12_RESOURCE_BARRIER barrier = MakeTransition(resource, currentState, targetState);
-    cmdList->ResourceBarrier(1, &barrier);
-    currentState = targetState;
-}
-
-D3D12_GPU_DESCRIPTOR_HANDLE DirectXApp::GetParticleDrawSrv() const
-{
-    const UINT sourceIndex = mParticleSourceIndexA ? 0u : 1u;
-    D3D12_GPU_DESCRIPTOR_HANDLE handle = mCbvHeap->GetGPUDescriptorHandleForHeapStart();
-    handle.ptr += static_cast<SIZE_T>(mParticleSrvIndex + sourceIndex) * mCbvSrvUavDescriptorSize;
-    return handle;
-}
-
-void DirectXApp::ExecuteParticleSimulation()
-{
-    if (!mParticleSimCB || !mParticleBuffers[0] || !mParticleBuffers[1] ||
-        !mParticleCounters[0] || !mParticleCounters[1] || !mParticleCounterReadback ||
-        !mParticleCounterResetUpload || !mRenderingSystem ||
-        !mRenderingSystem->GetParticleComputePSO() || !mRenderingSystem->GetParticleRootSignature())
-    {
-        return;
-    }
-
-    const UINT sourceIndex = mParticleSourceIndexA ? 0u : 1u;
-    const UINT destIndex = 1u - sourceIndex;
-
-    ThrowIfFailed(mDirectCmdListAlloc->Reset());
-    ThrowIfFailed(mCommandList->Reset(
-        mDirectCmdListAlloc.Get(),
-        mRenderingSystem->GetParticleComputePSO()));
-
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleCounters[destIndex].Get(),
-        mParticleCounterStates[destIndex],
-        D3D12_RESOURCE_STATE_COPY_DEST);
-    mCommandList->CopyBufferRegion(
-        mParticleCounters[destIndex].Get(),
-        0,
-        mParticleCounterResetUpload.Get(),
-        0,
-        sizeof(UINT));
-
-    const UINT workItemCount = (std::max)(mParticleAliveCount, mParticleSpawnCount);
-    if (workItemCount == 0u)
-    {
-        TransitionParticleResource(
-            mCommandList.Get(),
-            mParticleCounters[destIndex].Get(),
-            mParticleCounterStates[destIndex],
-            D3D12_RESOURCE_STATE_COPY_SOURCE);
-        mCommandList->CopyBufferRegion(
-            mParticleCounterReadback.Get(), 0,
-            mParticleCounters[destIndex].Get(), 0,
-            sizeof(UINT));
-        mParticleSourceIndexA = (destIndex == 0u);
-
-        ThrowIfFailed(mCommandList->Close());
-        ID3D12CommandList* cmdLists[] = { mCommandList.Get() };
-        mCommandQueue->ExecuteCommandLists(1, cmdLists);
-        FlushCommandQueue();
-        return;
-    }
-
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleBuffers[sourceIndex].Get(),
-        mParticleBufferStates[sourceIndex],
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleBuffers[destIndex].Get(),
-        mParticleBufferStates[destIndex],
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleCounters[sourceIndex].Get(),
-        mParticleCounterStates[sourceIndex],
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleCounters[destIndex].Get(),
-        mParticleCounterStates[destIndex],
-        D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-
-    mCommandList->SetComputeRootSignature(mRenderingSystem->GetParticleRootSignature());
-
-    D3D12_GPU_DESCRIPTOR_HANDLE gpuBase = mCbvHeap->GetGPUDescriptorHandleForHeapStart();
-    D3D12_GPU_DESCRIPTOR_HANDLE srvHandle = gpuBase;
-    srvHandle.ptr += static_cast<SIZE_T>(mParticleSrvIndex + sourceIndex) * mCbvSrvUavDescriptorSize;
-    D3D12_GPU_DESCRIPTOR_HANDLE consumeHandle = gpuBase;
-    consumeHandle.ptr += static_cast<SIZE_T>(mParticleUavStartIndex + sourceIndex) * mCbvSrvUavDescriptorSize;
-    D3D12_GPU_DESCRIPTOR_HANDLE appendHandle = gpuBase;
-    appendHandle.ptr += static_cast<SIZE_T>(mParticleUavStartIndex + destIndex) * mCbvSrvUavDescriptorSize;
-
-    ID3D12DescriptorHeap* heaps[] = { mCbvHeap.Get() };
-    mCommandList->SetDescriptorHeaps(1, heaps);
-    mCommandList->SetComputeRootDescriptorTable(0, srvHandle);
-    mCommandList->SetComputeRootDescriptorTable(1, consumeHandle);
-    mCommandList->SetComputeRootDescriptorTable(2, appendHandle);
-    mCommandList->SetComputeRootConstantBufferView(3, mParticleSimCB->Resource()->GetGPUVirtualAddress());
-
-    const UINT groupsX = (workItemCount + 255u) / 256u;
-    mCommandList->Dispatch(groupsX, 1, 1);
-
-    D3D12_RESOURCE_BARRIER uavBarrier = {};
-    uavBarrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    uavBarrier.UAV.pResource = mParticleBuffers[destIndex].Get();
-    mCommandList->ResourceBarrier(1, &uavBarrier);
-
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleCounters[destIndex].Get(),
-        mParticleCounterStates[destIndex],
-        D3D12_RESOURCE_STATE_COPY_SOURCE);
-    mCommandList->CopyBufferRegion(
-        mParticleCounterReadback.Get(), 0,
-        mParticleCounters[destIndex].Get(), 0,
-        sizeof(UINT));
-
-    // Готовый буфер — в SRV, чтобы проход освещения/частиц рисовал без лишних барьеров.
-    TransitionParticleResource(
-        mCommandList.Get(),
-        mParticleBuffers[destIndex].Get(),
-        mParticleBufferStates[destIndex],
-        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-
-    mParticleSourceIndexA = (destIndex == 0u);
-
-    ThrowIfFailed(mCommandList->Close());
-    ID3D12CommandList* cmdLists[] = { mCommandList.Get() };
-    mCommandQueue->ExecuteCommandLists(1, cmdLists);
-    FlushCommandQueue();
+    CreateTextureFromPixels(
+        static_cast<UINT>(image.width),
+        static_cast<UINT>(image.height),
+        image.data.data(),
+        static_cast<UINT>(image.width) * 4,
+        DXGI_FORMAT_B8G8R8A8_UNORM,
+        texture);
 }
 
 void DirectXApp::CreateColorTexture(

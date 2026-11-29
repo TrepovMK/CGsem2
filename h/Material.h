@@ -8,8 +8,8 @@ struct Material
 {
     std::string Name;
 
-    std::string DiffuseMap;      // имя .tga файла
-    UINT SrvHeapIndex = 0;       // индекс SRV в куче
+    std::string DiffuseMap;      // РёРјСЏ .tga С„Р°Р№Р»Р°
+    UINT SrvHeapIndex = 0;       // РёРЅРґРµРєСЃ SRV РІ РєСѓС‡Рµ
 
     Microsoft::WRL::ComPtr<ID3D12Resource> DiffuseTexture;
 };

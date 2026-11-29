@@ -7,6 +7,7 @@ cbuffer cbPerObject : register(b0)
     float4x4 mWorldViewProj;
     float4 mUVTransform;
     float4 mCurtainParams;
+    float4 mTerrainParams;
 };
 
 struct VSInput

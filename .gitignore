@@ -359,5 +359,8 @@ MigrationBackup/
 # Ionide (cross platform F# VS Code tools) working folder
 .ionide/
 
+# Local laboratory verification build
+/build-lab1/
+
 # Fody - auto-generated XML schema
 FodyWeavers.xsd
