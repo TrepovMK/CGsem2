@@ -53,6 +53,14 @@ bool GBuffer::CreateTextures(ID3D12Device* device)
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
         IID_PPV_ARGS(&mTextures[GBUFFER_DEPTH])));
 
+    texDesc.Format = GetFormat(GBUFFER_MOTION);
+    clearValue = {};
+    clearValue.Format = texDesc.Format;
+    ThrowIfFailed(device->CreateCommittedResource(
+        &heapProps, D3D12_HEAP_FLAG_NONE, &texDesc,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, &clearValue,
+        IID_PPV_ARGS(&mTextures[GBUFFER_MOTION])));
+
     return true;
 }
 
@@ -69,8 +77,7 @@ bool GBuffer::CreateRTVs(ID3D12Device* device)
     {
         D3D12_RENDER_TARGET_VIEW_DESC rtvDesc = {};
         rtvDesc.ViewDimension = D3D12_RTV_DIMENSION_TEXTURE2D;
-        rtvDesc.Format = (i == GBUFFER_ALBEDO) ? mAlbedoFormat :
-                         (i == GBUFFER_NORMAL) ? mNormalFormat : mDepthFormat;
+        rtvDesc.Format = GetFormat(static_cast<GBUFFER_TEXTURE_TYPE>(i));
         device->CreateRenderTargetView(mTextures[i].Get(), &rtvDesc, handle);
         handle.ptr += mRtvDescriptorSize;
     }
@@ -94,8 +101,7 @@ bool GBuffer::CreateSRVs(ID3D12Device* device)
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Texture2D.MipLevels = 1;
-        srvDesc.Format = (i == GBUFFER_ALBEDO) ? mAlbedoFormat :
-                         (i == GBUFFER_NORMAL) ? mNormalFormat : mDepthFormat;
+        srvDesc.Format = GetFormat(static_cast<GBUFFER_TEXTURE_TYPE>(i));
         device->CreateShaderResourceView(mTextures[i].Get(), &srvDesc, handle);
         handle.ptr += mCbvSrvDescriptorSize;
     }
@@ -134,6 +140,7 @@ DXGI_FORMAT GBuffer::GetFormat(GBUFFER_TEXTURE_TYPE type)
     case GBUFFER_ALBEDO: return mAlbedoFormat;
     case GBUFFER_NORMAL: return mNormalFormat;
     case GBUFFER_DEPTH:  return mDepthFormat;
+    case GBUFFER_MOTION: return DXGI_FORMAT_R16G16_FLOAT;
     default:             return DXGI_FORMAT_UNKNOWN;
     }
 }
@@ -160,6 +167,8 @@ void GBuffer::ClearRenderTargets(
 {
     const float defaultAlbedo[] = { 0.0f, 0.0f, 0.0f, 1.0f };
     const float defaultNormal[] = { 0.0f, 0.0f, 0.0f, 0.0f };
+    const float zeroMotion[4] = {};
+    cmdList->ClearRenderTargetView(GetRTV(GBUFFER_MOTION), zeroMotion, 0, nullptr);
     const float defaultDepth[] = { 1.0f, 0.0f, 0.0f, 0.0f };
 
     cmdList->ClearRenderTargetView(GetRTV(GBUFFER_ALBEDO), clearColorAlbedo ? clearColorAlbedo : defaultAlbedo, 0, nullptr);

@@ -24,13 +24,20 @@ public:
         ID3D12GraphicsCommandList* commandList,
         ID3D12CommandAllocator* commandAllocator,
         ID3D12Fence* fence,
-        UINT swapChainBufferCount,
+        UINT64& fenceValue,
         DXGI_FORMAT backBufferFormat);
 
     ~RenderingSystem();
 
     bool Initialize(UINT width, UINT height);
     void Shutdown();
+    bool Resize(UINT width, UINT height);
+    void ResetHistory() { mHistoryValid = false; }
+
+    bool TaaEnabled = true;
+    bool ReprojectionEnabled = true;
+    bool ClampEnabled = true;
+    bool ShowMotion = false;
     void FlushCommandQueue();
 
     void GeometryPass(
@@ -51,12 +58,11 @@ public:
 
     void LightingPass(
         ID3D12Resource* backBuffer,
-        D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle,
+        D3D12_CPU_DESCRIPTOR_HANDLE backBufferRtv,
         const std::vector<Light>& lights,
         const DirectX::XMFLOAT3& cameraPos,
         const D3D12_VIEWPORT& viewport,
         const D3D12_RECT& scissorRect,
-        int& currBackBufferIndex,
         IDXGISwapChain* swapChain,
         UploadBuffer<CameraConstants>* cameraCB,
         UploadBuffer<ShadowConstants>* shadowCB);
@@ -69,15 +75,23 @@ private:
     bool CreateGBuffer(UINT width, UINT height);
     bool CreateLightingResources();
     bool CreateShadowResources();
+    void CreateResolvePipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc);
+    void CreateResolveTargets(UINT width, UINT height);
 
     ID3D12Device* mDevice;
     ID3D12CommandQueue* mCommandQueue;
     ID3D12GraphicsCommandList* mCommandList;
     ID3D12CommandAllocator* mCommandAllocator;
     ID3D12Fence* mFence;
-    UINT mSwapChainBufferCount;
+    UINT64& mFenceValue;
     DXGI_FORMAT mBackBufferFormat;
-    UINT64 mFenceValue = 0;
+    ComPtr<ID3D12Resource> mResolveTextures[3]; // Lit color, then two history textures.
+    ComPtr<ID3D12DescriptorHeap> mResolveRtvHeap;
+    ComPtr<ID3D12DescriptorHeap> mResolveSrvHeap;
+    ComPtr<ID3D12RootSignature> mResolveRootSignature;
+    ComPtr<ID3D12PipelineState> mResolvePSO;
+    UINT mHistoryRead = 0;
+    bool mHistoryValid = false;
 
     std::unique_ptr<GBuffer> mGBuffer;
     std::unique_ptr<UploadBuffer<LightConstants>> mLightingCB;

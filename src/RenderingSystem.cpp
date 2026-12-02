@@ -5,6 +5,8 @@
 
 namespace
 {
+    constexpr DXGI_FORMAT HistoryFormat = DXGI_FORMAT_R16G16B16A16_FLOAT;
+
     D3D12_RESOURCE_BARRIER MakeTransition(
         ID3D12Resource* resource,
         D3D12_RESOURCE_STATES before,
@@ -26,14 +28,14 @@ RenderingSystem::RenderingSystem(
     ID3D12GraphicsCommandList* commandList,
     ID3D12CommandAllocator* commandAllocator,
     ID3D12Fence* fence,
-    UINT swapChainBufferCount,
+    UINT64& fenceValue,
     DXGI_FORMAT backBufferFormat)
     : mDevice(device)
     , mCommandQueue(commandQueue)
     , mCommandList(commandList)
     , mCommandAllocator(commandAllocator)
     , mFence(fence)
-    , mSwapChainBufferCount(swapChainBufferCount)
+    , mFenceValue(fenceValue)
     , mBackBufferFormat(backBufferFormat)
 {
 }
@@ -45,7 +47,18 @@ RenderingSystem::~RenderingSystem()
 
 bool RenderingSystem::Initialize(UINT width, UINT height)
 {
-    return CreateGBuffer(width, height) && CreateLightingResources() && CreateShadowResources();
+    return Resize(width, height) && CreateLightingResources() && CreateShadowResources();
+}
+
+bool RenderingSystem::Resize(UINT width, UINT height)
+{
+    if (!CreateGBuffer(width, height))
+        return false;
+
+    CreateResolveTargets(width, height);
+    mHistoryRead = 0;
+    ResetHistory();
+    return true;
 }
 
 bool RenderingSystem::CreateGBuffer(UINT width, UINT height)
@@ -71,6 +84,8 @@ bool RenderingSystem::CreateLightingResources()
         gbufferRanges[i].BaseShaderRegister = i;
         gbufferRanges[i].OffsetInDescriptorsFromTableStart = D3D12_DESCRIPTOR_RANGE_OFFSET_APPEND;
     }
+
+    gbufferRanges[3].OffsetInDescriptorsFromTableStart = GBuffer::SHADOW_SRV_INDEX;
 
     D3D12_ROOT_PARAMETER rootParams[4] = {};
     rootParams[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
@@ -171,8 +186,100 @@ bool RenderingSystem::CreateLightingResources()
 
     ThrowIfFailed(mDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&mLightingPSO)));
 
+    CreateResolvePipeline(psoDesc);
     mLightingCB = std::make_unique<UploadBuffer<LightConstants>>(mDevice, 16, true);
     return true;
+}
+
+void RenderingSystem::CreateResolvePipeline(D3D12_GRAPHICS_PIPELINE_STATE_DESC psoDesc)
+{
+    const auto ps = d3dUtil::CompileShader(L"../src/taa.hlsl", nullptr, "PS", "ps_5_0");
+    D3D12_DESCRIPTOR_RANGE inputs = {};
+    inputs.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    inputs.NumDescriptors = 3;
+
+    D3D12_ROOT_PARAMETER params[2] = {};
+    params[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    params[0].DescriptorTable = {1, &inputs};
+    params[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+    params[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    params[1].Constants.Num32BitValues = 4;
+    params[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_STATIC_SAMPLER_DESC sampler = {};
+    sampler.Filter = D3D12_FILTER_MIN_MAG_MIP_LINEAR;
+    sampler.AddressU = sampler.AddressV = sampler.AddressW = D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
+    sampler.ComparisonFunc = D3D12_COMPARISON_FUNC_ALWAYS;
+    sampler.MaxAnisotropy = 1;
+    sampler.MaxLOD = D3D12_FLOAT32_MAX;
+    sampler.ShaderVisibility = D3D12_SHADER_VISIBILITY_PIXEL;
+
+    D3D12_ROOT_SIGNATURE_DESC desc = {};
+    desc.NumParameters = 2;
+    desc.pParameters = params;
+    desc.NumStaticSamplers = 1;
+    desc.pStaticSamplers = &sampler;
+
+    ComPtr<ID3DBlob> serialized;
+    ThrowIfFailed(D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1,
+                                              serialized.GetAddressOf(), nullptr));
+    ThrowIfFailed(mDevice->CreateRootSignature(0, serialized->GetBufferPointer(),
+        serialized->GetBufferSize(), IID_PPV_ARGS(&mResolveRootSignature)));
+
+    psoDesc.pRootSignature = mResolveRootSignature.Get();
+    psoDesc.PS = { ps->GetBufferPointer(), ps->GetBufferSize() };
+    psoDesc.BlendState.RenderTarget[0].BlendEnable = FALSE;
+    psoDesc.NumRenderTargets = 2;
+    psoDesc.RTVFormats[0] = HistoryFormat;
+    psoDesc.RTVFormats[1] = mBackBufferFormat;
+    ThrowIfFailed(mDevice->CreateGraphicsPipelineState(&psoDesc, IID_PPV_ARGS(&mResolvePSO)));
+}
+
+void RenderingSystem::CreateResolveTargets(UINT width, UINT height)
+{
+    D3D12_DESCRIPTOR_HEAP_DESC heapDesc = {};
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_RTV;
+    heapDesc.NumDescriptors = 3;
+    ThrowIfFailed(mDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(mResolveRtvHeap.ReleaseAndGetAddressOf())));
+
+    heapDesc.Type = D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV;
+    heapDesc.NumDescriptors = 6;
+    heapDesc.Flags = D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE;
+    ThrowIfFailed(mDevice->CreateDescriptorHeap(&heapDesc, IID_PPV_ARGS(mResolveSrvHeap.ReleaseAndGetAddressOf())));
+
+    D3D12_RESOURCE_DESC desc = {};
+    desc.Dimension = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    desc.Width = width;
+    desc.Height = height;
+    desc.DepthOrArraySize = 1;
+    desc.MipLevels = 1;
+    desc.Format = mBackBufferFormat;
+    desc.SampleDesc.Count = 1;
+    desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+
+    D3D12_HEAP_PROPERTIES heap = {};
+    heap.Type = D3D12_HEAP_TYPE_DEFAULT;
+    auto rtv = mResolveRtvHeap->GetCPUDescriptorHandleForHeapStart();
+    for (auto& texture : mResolveTextures)
+    {
+        ThrowIfFailed(mDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf())));
+        mDevice->CreateRenderTargetView(texture.Get(), nullptr, rtv);
+        desc.Format = HistoryFormat;
+        rtv.ptr += mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    }
+
+    auto srv = mResolveSrvHeap->GetCPUDescriptorHandleForHeapStart();
+    const UINT stride = mGBuffer->GetSrvDescriptorSize();
+    for (UINT read = 0; read < 2; ++read)
+    {
+        mDevice->CreateShaderResourceView(mResolveTextures[0].Get(), nullptr, srv);
+        srv.ptr += stride;
+        mDevice->CreateShaderResourceView(mResolveTextures[1 + read].Get(), nullptr, srv);
+        srv.ptr += stride;
+        mDevice->CreateShaderResourceView(mGBuffer->GetTexture(GBuffer::GBUFFER_MOTION), nullptr, srv);
+        srv.ptr += stride;
+    }
 }
 
 bool RenderingSystem::CreateShadowResources()
@@ -268,12 +375,13 @@ void RenderingSystem::GeometryPass(
     ThrowIfFailed(mCommandAllocator->Reset());
     ThrowIfFailed(mCommandList->Reset(mCommandAllocator, geometryPSO));
 
-    D3D12_RESOURCE_BARRIER gbufferToRT[3] = {
+    D3D12_RESOURCE_BARRIER gbufferToRT[GBuffer::GBUFFER_COUNT] = {
         MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_ALBEDO), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
         MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_NORMAL), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
-        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_DEPTH), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)
+        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_DEPTH), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET),
+        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_MOTION), D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET)
     };
-    mCommandList->ResourceBarrier(3, gbufferToRT);
+    mCommandList->ResourceBarrier(GBuffer::GBUFFER_COUNT, gbufferToRT);
 
     D3D12_RESOURCE_BARRIER depthBarrier = MakeTransition(
         depthStencilBuffer,
@@ -284,12 +392,13 @@ void RenderingSystem::GeometryPass(
     mGBuffer->ClearRenderTargets(mCommandList);
     mCommandList->ClearDepthStencilView(dsvHandle, D3D12_CLEAR_FLAG_DEPTH, 1.0f, 0, 0, nullptr);
 
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[3] = {
+    D3D12_CPU_DESCRIPTOR_HANDLE rtvs[GBuffer::GBUFFER_COUNT] = {
         mGBuffer->GetRTV(GBuffer::GBUFFER_ALBEDO),
         mGBuffer->GetRTV(GBuffer::GBUFFER_NORMAL),
-        mGBuffer->GetRTV(GBuffer::GBUFFER_DEPTH)
+        mGBuffer->GetRTV(GBuffer::GBUFFER_DEPTH),
+        mGBuffer->GetRTV(GBuffer::GBUFFER_MOTION)
     };
-    mCommandList->OMSetRenderTargets(3, rtvs, FALSE, &dsvHandle);
+    mCommandList->OMSetRenderTargets(GBuffer::GBUFFER_COUNT, rtvs, FALSE, &dsvHandle);
     mCommandList->RSSetViewports(1, &viewport);
     mCommandList->RSSetScissorRects(1, &scissorRect);
     mCommandList->SetGraphicsRootSignature(geometryRootSignature);
@@ -335,12 +444,13 @@ void RenderingSystem::GeometryPass(
         mCommandList->DrawIndexedInstanced(sm.IndexCount, 1, sm.IndexStart, 0, 0);
     }
 
-    D3D12_RESOURCE_BARRIER gbufferToSRV[3] = {
+    D3D12_RESOURCE_BARRIER gbufferToSRV[GBuffer::GBUFFER_COUNT] = {
         MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_ALBEDO), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
         MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_NORMAL), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
-        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_DEPTH), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
+        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_DEPTH), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE),
+        MakeTransition(mGBuffer->GetTexture(GBuffer::GBUFFER_MOTION), D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE)
     };
-    mCommandList->ResourceBarrier(3, gbufferToSRV);
+    mCommandList->ResourceBarrier(GBuffer::GBUFFER_COUNT, gbufferToSRV);
 
     depthBarrier = MakeTransition(
         depthStencilBuffer,
@@ -356,12 +466,11 @@ void RenderingSystem::GeometryPass(
 
 void RenderingSystem::LightingPass(
     ID3D12Resource* backBuffer,
-    D3D12_CPU_DESCRIPTOR_HANDLE rtvHandle,
+    D3D12_CPU_DESCRIPTOR_HANDLE backBufferRtv,
     const std::vector<Light>& lights,
     const DirectX::XMFLOAT3& cameraPos,
     const D3D12_VIEWPORT& viewport,
     const D3D12_RECT& scissorRect,
-    int& currBackBufferIndex,
     IDXGISwapChain* swapChain,
     UploadBuffer<CameraConstants>* cameraCB,
     UploadBuffer<ShadowConstants>* shadowCB)
@@ -369,19 +478,22 @@ void RenderingSystem::LightingPass(
     ThrowIfFailed(mCommandAllocator->Reset());
     ThrowIfFailed(mCommandList->Reset(mCommandAllocator, mLightingPSO.Get()));
 
-    D3D12_RESOURCE_BARRIER barrier = MakeTransition(
-        backBuffer,
-        D3D12_RESOURCE_STATE_PRESENT,
-        D3D12_RESOURCE_STATE_RENDER_TARGET);
-    mCommandList->ResourceBarrier(1, &barrier);
+    const auto transition = [this](ID3D12Resource* resource, D3D12_RESOURCE_STATES before,
+                                   D3D12_RESOURCE_STATES after)
+    {
+        const auto barrier = MakeTransition(resource, before, after);
+        mCommandList->ResourceBarrier(1, &barrier);
+    };
+    ID3D12Resource* current = mResolveTextures[0].Get();
+    transition(current, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const auto currentRtv = mResolveRtvHeap->GetCPUDescriptorHandleForHeapStart();
 
     mCommandList->RSSetViewports(1, &viewport);
     mCommandList->RSSetScissorRects(1, &scissorRect);
 
-    // Аддитивное освещение рисуется прямо в backbuffer поверх чёрного фона.
-    const float clearBack[] = { 0.0f, 0.0f, 0.0f, 1.0f };
-    mCommandList->ClearRenderTargetView(rtvHandle, clearBack, 0, nullptr);
-    mCommandList->OMSetRenderTargets(1, &rtvHandle, TRUE, nullptr);
+    const float clearColor[] = { 0.0f, 0.0f, 0.0f, 1.0f };
+    mCommandList->ClearRenderTargetView(currentRtv, clearColor, 0, nullptr);
+    mCommandList->OMSetRenderTargets(1, &currentRtv, TRUE, nullptr);
 
     mCommandList->SetGraphicsRootSignature(mLightingRootSignature.Get());
     ID3D12DescriptorHeap* heaps[] = { mGBuffer->GetSrvHeap() };
@@ -409,18 +521,39 @@ void RenderingSystem::LightingPass(
         mCommandList->DrawInstanced(3, 1, 0, 0);
     }
 
-    barrier = MakeTransition(
-        backBuffer,
-        D3D12_RESOURCE_STATE_RENDER_TARGET,
-        D3D12_RESOURCE_STATE_PRESENT);
-    mCommandList->ResourceBarrier(1, &barrier);
+    transition(current, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    const UINT writeIndex = 1 - mHistoryRead;
+    ID3D12Resource* output = mResolveTextures[1 + writeIndex].Get();
+    transition(output, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET);
+
+    auto outputRtv = currentRtv;
+    outputRtv.ptr += (1 + writeIndex) * mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
+    transition(backBuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET);
+    const D3D12_CPU_DESCRIPTOR_HANDLE resolveRtvs[] = {outputRtv, backBufferRtv};
+    mCommandList->OMSetRenderTargets(2, resolveRtvs, FALSE, nullptr);
+    mCommandList->SetPipelineState(mResolvePSO.Get());
+    mCommandList->SetGraphicsRootSignature(mResolveRootSignature.Get());
+    ID3D12DescriptorHeap* resolveHeaps[] = { mResolveSrvHeap.Get() };
+    mCommandList->SetDescriptorHeaps(1, resolveHeaps);
+    auto inputs = mResolveSrvHeap->GetGPUDescriptorHandleForHeapStart();
+    inputs.ptr += 3 * mHistoryRead * mGBuffer->GetSrvDescriptorSize();
+    mCommandList->SetGraphicsRootDescriptorTable(0, inputs);
+    const UINT settings[] = {
+        TaaEnabled && mHistoryValid && !ShowMotion, ReprojectionEnabled, ClampEnabled, ShowMotion
+    };
+    mCommandList->SetGraphicsRoot32BitConstants(1, 4, settings, 0);
+    mCommandList->DrawInstanced(3, 1, 0, 0);
+
+    transition(output, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+    transition(backBuffer, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT);
 
     ThrowIfFailed(mCommandList->Close());
     ID3D12CommandList* cmdLists[] = { mCommandList };
     mCommandQueue->ExecuteCommandLists(1, cmdLists);
 
-    swapChain->Present(0, 0);
-    currBackBufferIndex = (currBackBufferIndex + 1) % mSwapChainBufferCount;
+    ThrowIfFailed(swapChain->Present(0, 0));
+    mHistoryRead = writeIndex;
+    mHistoryValid = TaaEnabled && !ShowMotion;
 }
 
 void RenderingSystem::Shutdown()
@@ -433,6 +566,12 @@ void RenderingSystem::Shutdown()
         mGBuffer.reset();
     }
 
+    for (auto& texture : mResolveTextures)
+        texture.Reset();
+    mResolveRtvHeap.Reset();
+    mResolveSrvHeap.Reset();
+    mResolveRootSignature.Reset();
+    mResolvePSO.Reset();
     mLightingCB.reset();
     mLightingPSO.Reset();
     mLightingRootSignature.Reset();

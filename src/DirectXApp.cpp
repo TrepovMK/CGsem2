@@ -24,6 +24,18 @@ using namespace DirectX;
 
 namespace
 {
+    float Halton(UINT index, UINT base)
+    {
+        float value = 0.0f;
+        float weight = 1.0f;
+        for (; index != 0; index /= base)
+        {
+            weight /= static_cast<float>(base);
+            value += weight * static_cast<float>(index % base);
+        }
+        return value;
+    }
+
     bool IsCurtainMaterialToken(const std::string& materialName)
     {
         return materialName.find("curtain") != std::string::npos ||
@@ -412,10 +424,9 @@ void DirectXApp::BuildTerrainPSOs()
     psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets = 3;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    psoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    psoDesc.RTVFormats[2] = DXGI_FORMAT_R32_FLOAT;
+    psoDesc.NumRenderTargets = GBuffer::GBUFFER_COUNT;
+    for (UINT i = 0; i < GBuffer::GBUFFER_COUNT; ++i)
+        psoDesc.RTVFormats[i] = GBuffer::GetFormat(static_cast<GBuffer::GBUFFER_TEXTURE_TYPE>(i));
     psoDesc.DSVFormat = mDepthStencilFormat;
     psoDesc.SampleDesc.Count = 1;
 
@@ -443,10 +454,9 @@ void DirectXApp::BuildPSO()
     psoDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    psoDesc.NumRenderTargets = 3;
-    psoDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    psoDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    psoDesc.RTVFormats[2] = DXGI_FORMAT_R32_FLOAT;
+    psoDesc.NumRenderTargets = GBuffer::GBUFFER_COUNT;
+    for (UINT i = 0; i < GBuffer::GBUFFER_COUNT; ++i)
+        psoDesc.RTVFormats[i] = GBuffer::GetFormat(static_cast<GBuffer::GBUFFER_TEXTURE_TYPE>(i));
     psoDesc.DSVFormat = mDepthStencilFormat;
     psoDesc.SampleDesc.Count = 1;
 
@@ -473,10 +483,9 @@ void DirectXApp::BuildWireframePSO()
     wireframeDesc.DepthStencilState = CD3DX12_DEPTH_STENCIL_DESC(D3D12_DEFAULT);
     wireframeDesc.SampleMask = UINT_MAX;
     wireframeDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
-    wireframeDesc.NumRenderTargets = 3;
-    wireframeDesc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-    wireframeDesc.RTVFormats[1] = DXGI_FORMAT_R16G16B16A16_FLOAT;
-    wireframeDesc.RTVFormats[2] = DXGI_FORMAT_R32_FLOAT;
+    wireframeDesc.NumRenderTargets = GBuffer::GBUFFER_COUNT;
+    for (UINT i = 0; i < GBuffer::GBUFFER_COUNT; ++i)
+        wireframeDesc.RTVFormats[i] = GBuffer::GetFormat(static_cast<GBuffer::GBUFFER_TEXTURE_TYPE>(i));
     wireframeDesc.DSVFormat = mDepthStencilFormat;
     wireframeDesc.SampleDesc.Count = 1;
 
@@ -546,6 +555,7 @@ void DirectXApp::BuildObj(const std::string& path)
     // Для теней отправляем самые подробные листья без родительских сеток.
     mTerrainShadowSubmeshes = mTerrain.Select(BoundingFrustum(), XMFLOAT3(), false, false);
 
+    BuildTaaDemo(vertices, indices);
     mIndexCount = static_cast<UINT>(indices.size());
     const UINT vbByteSize = static_cast<UINT>(vertices.size() * sizeof(Vertex));
     const UINT ibByteSize = static_cast<UINT>(indices.size() * sizeof(uint32_t));
@@ -597,6 +607,48 @@ void DirectXApp::BuildObj(const std::string& path)
     mIndexBufferView.BufferLocation = mIndexBufferGPU->GetGPUVirtualAddress();
     mIndexBufferView.Format = DXGI_FORMAT_R32_UINT;
     mIndexBufferView.SizeInBytes = ibByteSize;
+}
+
+void DirectXApp::BuildTaaDemo(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
+{
+    mTaaDemoDrawList.clear();
+    const auto addQuad = [&](float x, float y, float z, float halfWidth, float halfHeight, float angle)
+    {
+        const UINT base = static_cast<UINT>(vertices.size());
+        const float cosine = cosf(angle);
+        const float sine = sinf(angle);
+        const XMFLOAT2 corners[] = {
+            {-halfWidth, halfHeight}, {halfWidth, halfHeight},
+            {halfWidth, -halfHeight}, {-halfWidth, -halfHeight}
+        };
+        for (const auto& corner : corners)
+        {
+            vertices.push_back({
+                {x + corner.x * cosine - corner.y * sine, y + corner.x * sine + corner.y * cosine, z},
+                {0.0f, 0.0f, -1.0f}, {0.0f, 0.0f}
+            });
+        }
+        indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+    };
+
+    UINT start = static_cast<UINT>(indices.size());
+    addQuad(0.0f, 0.0f, 115.0f, 150.0f, 80.0f, 0.0f);
+    mTaaDemoDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
+    mSubmeshes.push_back({start, 6, "terrain"});
+
+    start = static_cast<UINT>(indices.size());
+    for (int i = -38; i <= 38; ++i)
+    {
+        const float offset = static_cast<float>(i) * 1.7f;
+        addQuad(offset, offset * 0.3f, 112.0f, 0.055f + abs(i) * 0.004f, 19.0f, -0.48f);
+    }
+    mTaaDemoDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
+    mSubmeshes.push_back({start, static_cast<UINT>(indices.size()) - start, "terrain"});
+
+    start = static_cast<UINT>(indices.size());
+    addQuad(0.0f, 0.0f, 88.0f, 15.0f, 13.0f, 0.47f);
+    mTaaDemoDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
+    mSubmeshes.push_back({start, 6, "terrain"});
 }
 
 void DirectXApp::Shutdown()
@@ -762,7 +814,9 @@ bool DirectXApp::CreateSwapChain()
     sd.SwapEffect = DXGI_SWAP_EFFECT_FLIP_DISCARD;
     sd.Flags = DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH;
 
-    return SUCCEEDED(dxgiFactory->CreateSwapChain(mCommandQueue.Get(), &sd, &mSwapChain));
+    ComPtr<IDXGISwapChain> swapChain;
+    ThrowIfFailed(dxgiFactory->CreateSwapChain(mCommandQueue.Get(), &sd, &swapChain));
+    return SUCCEEDED(swapChain.As(&mSwapChain));
 }
 
 void DirectXApp::QueryDescriptorSizes()
@@ -899,6 +953,7 @@ bool DirectXApp::Initialize()
 
     BuildInputLayout();
     BuildObj("../assets/sponza.obj");
+    if (mTaaDemoDrawList.empty()) return false;
 
     std::vector<ParsedMaterial> parsed;
     LoadMTL("../assets/sponza.mtl", parsed);
@@ -1018,7 +1073,7 @@ bool DirectXApp::Initialize()
         mCommandList.Get(),
         mDirectCmdListAlloc.Get(),
         mFence.Get(),
-        SwapChainBufferCount,
+        mFenceValue,
         mBackBufferFormat);
 
     if (!mRenderingSystem->Initialize(mClientWidth, mClientHeight))
@@ -1032,7 +1087,7 @@ bool DirectXApp::Initialize()
         static_cast<float>(mClientWidth) / static_cast<float>(mClientHeight), 0.1f, 1500.0f);
     XMStoreFloat4x4(&mProj, P);
 
-    SetScene(0);
+    SetScene(2);
 
     mTimer.Reset();
     return true;
@@ -1045,6 +1100,7 @@ bool DirectXApp::InitializeApp()
 
 void DirectXApp::SetScene(int scene)
 {
+    ResetTemporalState();
     mCurrentScene = scene;
     mUVOffsetU = 0.0f;
     mUVOffsetV = 0.0f;
@@ -1055,11 +1111,17 @@ void DirectXApp::SetScene(int scene)
         mYaw = XM_PIDIV2;
         mPitch = -0.28f;
     }
-    else
+    else if (scene == 1)
     {
         mEyePos = XMFLOAT3(0.0f, 200.0f, -700.0f);
         mYaw = XM_PIDIV2;
         mPitch = -0.10f;
+    }
+    else
+    {
+        mEyePos = XMFLOAT3(0.0f, 0.0f, 0.0f);
+        mYaw = XM_PIDIV2;
+        mPitch = 0.0f;
     }
 }
 
@@ -1105,7 +1167,7 @@ void DirectXApp::UpdateTerrainDrawLists(const DirectX::BoundingFrustum& frustum)
             mShadowDrawList.push_back(mTerrainSubmeshOffset + local);
         }
     }
-    else
+    else if (mCurrentScene == 1)
     {
         for (uint32_t index : mSponzaDrawList)
         {
@@ -1116,22 +1178,87 @@ void DirectXApp::UpdateTerrainDrawLists(const DirectX::BoundingFrustum& frustum)
 
 ID3D12Resource* DirectXApp::CurrentBackBuffer() const
 {
-    return mSwapChainBuffer[mCurrBackBuffer].Get();
+    return mSwapChainBuffer[mSwapChain->GetCurrentBackBufferIndex()].Get();
 }
 
 D3D12_CPU_DESCRIPTOR_HANDLE DirectXApp::CurrentBackBufferView() const
 {
     D3D12_CPU_DESCRIPTOR_HANDLE handle = mRtvHeap->GetCPUDescriptorHandleForHeapStart();
-    handle.ptr += mCurrBackBuffer * mRtvDescriptorSize;
+    handle.ptr += mSwapChain->GetCurrentBackBufferIndex() * mRtvDescriptorSize;
     return handle;
+}
+
+void DirectXApp::ResetTemporalState()
+{
+    mJitterFrame = 0;
+    mPreviousFrameValid = false;
+    if (mRenderingSystem)
+        mRenderingSystem->ResetHistory();
 }
 
 void DirectXApp::OnResize()
 {
+    const int width = window.GetWidth();
+    const int height = window.GetHeight();
+    mAppPaused = width == 0 || height == 0;
+    if (!mRenderingSystem || mAppPaused || (width == mClientWidth && height == mClientHeight))
+        return;
+
+    FlushCommandQueue();
+    for (auto& buffer : mSwapChainBuffer)
+        buffer.Reset();
+    mDepthStencilBuffer.Reset();
+    ThrowIfFailed(mSwapChain->ResizeBuffers(SwapChainBufferCount, width, height,
+                                            mBackBufferFormat, DXGI_SWAP_CHAIN_FLAG_ALLOW_MODE_SWITCH));
+    mClientWidth = width;
+    mClientHeight = height;
+    CreateRenderTargetViews();
+    CreateDepthStencilBuffer();
+    CreateViewportAndScissor();
+    if (!mRenderingSystem->Resize(width, height))
+        throw std::runtime_error("Unable to recreate TAA targets");
+    mRenderingSystem->GetGBuffer()->CreateShadowSRV(device.Get(), mShadowMap.Get(), kNumCascades);
+    ResetTemporalState();
 }
 
 void DirectXApp::OnKeyDown(WPARAM wParam)
 {
+    if (!mRenderingSystem)
+        return;
+
+    switch (wParam)
+    {
+    case VK_F1:
+        mRenderingSystem->TaaEnabled = !mRenderingSystem->TaaEnabled;
+        ResetTemporalState();
+        break;
+    case VK_F2:
+        mRenderingSystem->ShowMotion = !mRenderingSystem->ShowMotion;
+        mRenderingSystem->ResetHistory();
+        break;
+    case VK_F3:
+        mRenderingSystem->ReprojectionEnabled = !mRenderingSystem->ReprojectionEnabled;
+        mRenderingSystem->ResetHistory();
+        break;
+    case VK_F4:
+        mRenderingSystem->ClampEnabled = !mRenderingSystem->ClampEnabled;
+        mRenderingSystem->ResetHistory();
+        break;
+    case VK_F5:
+        mAnimateDemo = !mAnimateDemo;
+        break;
+    case VK_F6:
+        SetScene(2);
+        break;
+    case VK_F7:
+    {
+        const bool atAlternateView = mCurrentScene == 2 && mEyePos.x > 10.0f;
+        SetScene(2);
+        mEyePos.x = atAlternateView ? 0.0f : 20.0f;
+        break;
+    }
+    }
+
     if (wParam == 'T')
     {
         mAnimateTextures = !mAnimateTextures;
@@ -1193,6 +1320,7 @@ int DirectXApp::Run()
         }
         else
         {
+            OnResize();
             mTimer.Tick();
             if (!mAppPaused)
             {
@@ -1237,11 +1365,17 @@ void DirectXApp::CalculateFrameStats()
         }
         else
         {
-            windowText << L" | Sponza";
+            windowText << (mCurrentScene == 1 ? L" | Sponza" : L" | TAA demo");
         }
 
-        windowText << L" | 3:Material 4:Normals 5:Wire 8:Culling 9:LOD"
-                   << L" | Num1:Terrain Num3:Sponza";
+        if (mCurrentScene != 2)
+            windowText << L" | 3:Material 4:Normals 5:Wire 8:Culling 9:LOD";
+        windowText << L" | F1 TAA " << (mRenderingSystem->TaaEnabled ? L"ON" : L"OFF")
+                   << L" | F2 Motion " << (mRenderingSystem->ShowMotion ? L"ON" : L"OFF")
+                   << L" | F3 Reproject " << (mRenderingSystem->ReprojectionEnabled ? L"ON" : L"OFF")
+                   << L" | F4 Clamp " << (mRenderingSystem->ClampEnabled ? L"ON" : L"OFF")
+                   << L" | F5 Animate " << (mAnimateDemo ? L"ON" : L"OFF")
+                   << L" | F6 Demo | F7 Camera";
         SetWindowTextW(window.GetHandle(), windowText.str().c_str());
 
         mFrameCount = 0;
@@ -1301,8 +1435,24 @@ void DirectXApp::Update(const Timer& gt)
     cameraFrustum.Transform(worldFrustum, XMMatrixInverse(nullptr, view));
     UpdateTerrainDrawLists(worldFrustum);
 
+    XMMATRIX jitteredProj = proj;
+    if (mRenderingSystem->TaaEnabled)
+    {
+        const UINT sample = mJitterFrame % 16 + 1;
+        const float x = 2.0f * (Halton(sample, 2) - 0.5f) / mClientWidth;
+        const float y = 2.0f * (Halton(sample, 3) - 0.5f) / mClientHeight;
+        jitteredProj.r[2] += XMVectorSet(x, y, 0.0f, 0.0f);
+    }
+
+    const XMMATRIX viewProj = view * proj;
+    const XMMATRIX previousViewProj = mPreviousFrameValid ? XMLoadFloat4x4(&mPreviousViewProj) : viewProj;
+    if (mCurrentScene == 2 && mAnimateDemo)
+        mDemoTime += dt;
+    const float demoX = 28.0f * sinf(mDemoTime * 2.5f);
+    const float previousDemoX = mPreviousFrameValid ? mPreviousDemoX : demoX;
+
     CameraConstants camConstants;
-    XMMATRIX invViewProj = XMMatrixInverse(nullptr, view * proj);
+    XMMATRIX invViewProj = XMMatrixInverse(nullptr, view * jitteredProj);
     XMStoreFloat4x4(&camConstants.mInvViewProj, XMMatrixTranspose(invViewProj));
     camConstants.mCameraPos = mEyePos;
     camConstants.mScreenSize = XMFLOAT2(static_cast<float>(mClientWidth), static_cast<float>(mClientHeight));
@@ -1319,30 +1469,46 @@ void DirectXApp::Update(const Timer& gt)
     mUVScaleU = (std::max)(0.1f, mUVScaleU);
     mUVScaleV = (std::max)(0.1f, mUVScaleV);
 
-    XMMATRIX world = XMMatrixIdentity();
-    XMMATRIX worldViewProj = world * view * proj;
-
     for (UINT i = 0; i < mSubmeshes.size(); ++i)
     {
+        const bool moving = i == mTaaDemoDrawList.back();
+        const XMMATRIX world = XMMatrixTranslation(moving ? demoX : 0.0f, 0.0f, 0.0f);
+        const XMMATRIX previousWorld = XMMatrixTranslation(moving ? previousDemoX : 0.0f, 0.0f, 0.0f);
         ObjectConstants objConstants;
         XMStoreFloat4x4(&objConstants.mWorld, XMMatrixTranspose(world));
-        XMStoreFloat4x4(&objConstants.mWorldViewProj, XMMatrixTranspose(worldViewProj));
+        XMStoreFloat4x4(&objConstants.mWorldViewProj, XMMatrixTranspose(world * view * jitteredProj));
+        XMStoreFloat4x4(&objConstants.mCurrentUnjitteredWvp, XMMatrixTranspose(world * viewProj));
+        XMStoreFloat4x4(&objConstants.mPreviousUnjitteredWvp, XMMatrixTranspose(previousWorld * previousViewProj));
         objConstants.mUVTransform = XMFLOAT4(mUVScaleU, mUVScaleV, mUVOffsetU, mUVOffsetV);
         objConstants.mCurtainParams = XMFLOAT4(
             gt.TotalTime(),
             IsCurtainMaterialName(mSubmeshes[i].MaterialName) ? 0.08f : 0.0f,
             3.5f,
             1.8f);
+        objConstants.mPreviousCurtainParams = objConstants.mCurtainParams;
+        if (mPreviousFrameValid)
+            objConstants.mPreviousCurtainParams.x = mPreviousTime;
         objConstants.mTerrainParams = XMFLOAT4(
             static_cast<float>(mTerrainViewMode),
             i < mSubmeshLevels.size() ? static_cast<float>(mSubmeshLevels[i]) : 0.0f,
             mWireframeMode ? 1.0f : 0.0f,
             0.0f);
+        if (i == mTaaDemoDrawList[0])
+            objConstants.mDemoColor = XMFLOAT4(0.08f, 0.12f, 0.19f, 1.0f);
+        if (i == mTaaDemoDrawList[1])
+            objConstants.mDemoColor = XMFLOAT4(0.9f, 0.92f, 0.96f, 1.0f);
+        if (moving)
+            objConstants.mDemoColor = XMFLOAT4(0.98f, 0.38f, 0.08f, 1.0f);
         mObjectCB->CopyData(i, objConstants);
     }
 
     // Нелинейные сплиты каскадов + матрицы света для CSM.
     UpdateCascades();
+
+    XMStoreFloat4x4(&mPreviousViewProj, viewProj);
+    mPreviousDemoX = demoX;
+    mPreviousTime = gt.TotalTime();
+    mPreviousFrameValid = true;
 }
 
 void DirectXApp::Draw(const Timer& gt)
@@ -1369,7 +1535,7 @@ void DirectXApp::Draw(const Timer& gt)
     {
         geometryPSO = mWireframeMode ? mWireframePSO.Get() : mPSO.Get();
         geometryRootSignature = mRootSignature.Get();
-        drawList = &mSponzaDrawList;
+        drawList = mCurrentScene == 1 ? &mSponzaDrawList : &mTaaDemoDrawList;
     }
 
     mRenderingSystem->GeometryPass(
@@ -1395,11 +1561,12 @@ void DirectXApp::Draw(const Timer& gt)
         mEyePos,
         mScreenViewport,
         mScissorRect,
-        mCurrBackBuffer,
         mSwapChain.Get(),
         mCameraCB.get(),
         mShadowCB.get());
 
+    if (mRenderingSystem->TaaEnabled)
+        ++mJitterFrame;
     FlushCommandQueue();
 }
 

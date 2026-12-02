@@ -95,6 +95,17 @@ private:
     UINT mLastCulledTerrainNodes = 0;
     std::array<UINT, 5> mTerrainLevelCounts = {};
     void SetScene(int scene);
+    void ResetTemporalState();
+    void BuildTaaDemo(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices);
+
+    std::vector<uint32_t> mTaaDemoDrawList;
+    XMFLOAT4X4 mPreviousViewProj = MathHelper::Identity4x4();
+    UINT mJitterFrame = 0;
+    bool mPreviousFrameValid = false;
+    bool mAnimateDemo = false;
+    float mDemoTime = 0.0f;
+    float mPreviousDemoX = 0.0f;
+    float mPreviousTime = 0.0f;
     void UpdateTerrainDrawLists(const DirectX::BoundingFrustum& frustum);
     void BuildTerrainRootSignature();
     void BuildTerrainPSOs();
@@ -118,10 +129,9 @@ private:
     ComPtr<ID3D12Fence> mFence;
     UINT64 mFenceValue = 0;
 
-    ComPtr<IDXGISwapChain> mSwapChain;
+    ComPtr<IDXGISwapChain3> mSwapChain;
     static const int SwapChainBufferCount = 2;
     ComPtr<ID3D12Resource> mSwapChainBuffer[SwapChainBufferCount];
-    int mCurrBackBuffer = 0;
 
     ComPtr<ID3D12DescriptorHeap> mRtvHeap;
     ComPtr<ID3D12DescriptorHeap> mDsvHeap;

@@ -2,6 +2,8 @@ Texture2D gAlbedoMap : register(t0);
 Texture2D gNormalMap : register(t1);
 SamplerState gSampler : register(s0);
 
+#include "motion.hlsli"
+
 cbuffer cbPerObject : register(b0)
 {
     float4x4 mWorld;
@@ -9,6 +11,9 @@ cbuffer cbPerObject : register(b0)
     float4 mUVTransform;
     float4 mCurtainParams;
     float4 mTerrainParams;
+    float4x4 mCurrentUnjitteredWvp;
+    float4x4 mPreviousUnjitteredWvp;
+    float4 mPreviousCurtainParams;
 };
 
 struct VSInput
@@ -24,6 +29,8 @@ struct VSOutput
     float3 WorldPos : POSITION0;
     float3 Normal : NORMAL0;
     float2 TexC : TEXCOORD0;
+    float4 CurrentClip : TEXCOORD1;
+    float4 PreviousClip : TEXCOORD2;
 };
 
 struct PSOutput
@@ -31,6 +38,7 @@ struct PSOutput
     float4 Albedo : SV_Target0;
     float4 Normal : SV_Target1;
     float Depth : SV_Target2;
+    float2 Motion : SV_Target3;
 };
 
 VSOutput VS(VSInput vin)
@@ -38,6 +46,8 @@ VSOutput VS(VSInput vin)
     VSOutput vout;
     float4 worldPos = mul(float4(vin.Pos, 1.0f), mWorld);
     vout.PosH = mul(float4(vin.Pos, 1.0f), mWorldViewProj);
+    vout.CurrentClip = mul(float4(vin.Pos, 1.0f), mCurrentUnjitteredWvp);
+    vout.PreviousClip = mul(float4(vin.Pos, 1.0f), mPreviousUnjitteredWvp);
     vout.WorldPos = worldPos.xyz;
     vout.Normal = normalize(mul(vin.Normal, (float3x3)mWorld));
     vout.TexC = vin.Tex;
@@ -90,5 +100,6 @@ PSOutput PS(VSOutput pin)
     pout.Albedo = albedo;
     pout.Normal = float4(normalW, 1.0f);
     pout.Depth = pin.PosH.z;
+    pout.Motion = MotionVector(pin.CurrentClip, pin.PreviousClip);
     return pout;
 }

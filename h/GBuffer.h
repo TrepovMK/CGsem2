@@ -13,6 +13,7 @@ public:
         GBUFFER_ALBEDO = 0,
         GBUFFER_NORMAL,
         GBUFFER_DEPTH,
+        GBUFFER_MOTION,
         GBUFFER_COUNT
     };
 
@@ -25,8 +26,8 @@ public:
     ID3D12DescriptorHeap* GetSrvHeap() const { return mSrvHeap.Get(); }
     UINT GetSrvDescriptorSize() const { return mCbvSrvDescriptorSize; }
 
-    // Слот 3 в SRV-куче зарезервирован под Texture2DArray каскадных теней.
-    static constexpr UINT SHADOW_SRV_INDEX = 3;
+    // Слот после G-buffer в SRV-куче зарезервирован под Texture2DArray каскадных теней.
+    static constexpr UINT SHADOW_SRV_INDEX = GBUFFER_COUNT;
     static constexpr UINT SRV_COUNT = GBUFFER_COUNT + 1;
     bool CreateShadowSRV(ID3D12Device* device, ID3D12Resource* shadowMap, unsigned int cascadeCount);
 
