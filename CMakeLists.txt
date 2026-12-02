@@ -31,6 +31,7 @@ add_executable(CG_Sem2
         src/terrain.hlsl
         src/shaders.hlsl
         src/lighting.hlsl
+        src/atmosphere.hlsli
         src/taa.hlsl
         src/motion.hlsli
         src/TgaLoader.cpp
@@ -49,7 +50,7 @@ target_link_libraries(CG_Sem2 PRIVATE d3d12 dxgi d3dcompiler windowscodecs ole32
 if(MSVC)
     target_compile_options(CG_Sem2 PRIVATE /utf-8)
 endif()
-set_source_files_properties(src/terrain.hlsl src/shaders.hlsl src/lighting.hlsl src/taa.hlsl src/motion.hlsli
+set_source_files_properties(src/terrain.hlsl src/shaders.hlsl src/lighting.hlsl src/atmosphere.hlsli src/taa.hlsl src/motion.hlsli
         PROPERTIES HEADER_FILE_ONLY TRUE)
 set_target_properties(CG_Sem2 PROPERTIES
         VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}/build")

@@ -153,7 +153,7 @@ bool RenderingSystem::CreateLightingResources()
     psoDesc.pRootSignature = mLightingRootSignature.Get();
     psoDesc.PrimitiveTopologyType = D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
     psoDesc.NumRenderTargets = 1;
-    psoDesc.RTVFormats[0] = mBackBufferFormat;
+    psoDesc.RTVFormats[0] = HistoryFormat;
     psoDesc.SampleDesc.Count = 1;
     psoDesc.SampleMask = UINT_MAX;
     psoDesc.RasterizerState.FillMode = D3D12_FILL_MODE_SOLID;
@@ -253,7 +253,7 @@ void RenderingSystem::CreateResolveTargets(UINT width, UINT height)
     desc.Height = height;
     desc.DepthOrArraySize = 1;
     desc.MipLevels = 1;
-    desc.Format = mBackBufferFormat;
+    desc.Format = HistoryFormat;
     desc.SampleDesc.Count = 1;
     desc.Flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
 
@@ -265,7 +265,6 @@ void RenderingSystem::CreateResolveTargets(UINT width, UINT height)
         ThrowIfFailed(mDevice->CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, nullptr, IID_PPV_ARGS(texture.ReleaseAndGetAddressOf())));
         mDevice->CreateRenderTargetView(texture.Get(), nullptr, rtv);
-        desc.Format = HistoryFormat;
         rtv.ptr += mDevice->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_RTV);
     }
 

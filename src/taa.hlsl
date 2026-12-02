@@ -55,5 +55,16 @@ float4 Resolve(float4 position)
 void PS(float4 position : SV_Position, out float4 history : SV_Target0, out float4 display : SV_Target1)
 {
     history = Resolve(position);
-    display = history;
+    if (gShowMotion)
+    {
+        display = history;
+        return;
+    }
+
+    float3 radiance = max(history.rgb, 0.0f);
+    float luminance = dot(radiance, float3(0.2126f, 0.7152f, 0.0722f));
+    float3 mapped = radiance / (1.0f + luminance);
+    float3 srgb = lerp(12.92f * mapped, 1.055f * pow(mapped, 1.0f / 2.4f) - 0.055f,
+                      step(0.0031308f, mapped));
+    display = float4(srgb, 1.0f);
 }

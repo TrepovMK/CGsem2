@@ -556,6 +556,7 @@ void DirectXApp::BuildObj(const std::string& path)
     mTerrainShadowSubmeshes = mTerrain.Select(BoundingFrustum(), XMFLOAT3(), false, false);
 
     BuildTaaDemo(vertices, indices);
+    BuildAtmosphereDemo(vertices, indices);
     mIndexCount = static_cast<UINT>(indices.size());
     const UINT vbByteSize = static_cast<UINT>(vertices.size() * sizeof(Vertex));
     const UINT ibByteSize = static_cast<UINT>(indices.size() * sizeof(uint32_t));
@@ -648,6 +649,58 @@ void DirectXApp::BuildTaaDemo(std::vector<Vertex>& vertices, std::vector<uint32_
     start = static_cast<UINT>(indices.size());
     addQuad(0.0f, 0.0f, 88.0f, 15.0f, 13.0f, 0.47f);
     mTaaDemoDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
+    mSubmeshes.push_back({start, 6, "terrain"});
+}
+
+void DirectXApp::BuildAtmosphereDemo(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices)
+{
+    mAtmosphereDrawList.clear();
+    const auto addFace = [&](XMVECTOR center, XMVECTOR u, XMVECTOR v)
+    {
+        const UINT base = static_cast<UINT>(vertices.size());
+        XMFLOAT3 normal;
+        XMStoreFloat3(&normal, XMVector3Normalize(XMVector3Cross(u, v)));
+        const XMVECTOR positions[] = {center - u - v, center + u - v, center + u + v, center - u + v};
+        for (const XMVECTOR position : positions)
+        {
+            XMFLOAT3 point;
+            XMStoreFloat3(&point, position);
+            vertices.push_back({point, normal, {0.0f, 0.0f}});
+        }
+        indices.insert(indices.end(), {base, base + 1, base + 2, base, base + 2, base + 3});
+    };
+
+    const auto addBox = [&](float x, float y, float z, float hx, float hy, float hz)
+    {
+        const XMVECTOR center = XMVectorSet(x, y, z, 0.0f);
+        const XMVECTOR right = XMVectorSet(hx, 0.0f, 0.0f, 0.0f);
+        const XMVECTOR up = XMVectorSet(0.0f, hy, 0.0f, 0.0f);
+        const XMVECTOR forward = XMVectorSet(0.0f, 0.0f, hz, 0.0f);
+        addFace(center - forward, right, -up);
+        addFace(center + forward, right, up);
+        addFace(center + right, up, forward);
+        addFace(center - right, up, -forward);
+        addFace(center + up, forward, right);
+        addFace(center - up, right, forward);
+    };
+
+    UINT start = static_cast<UINT>(indices.size());
+    const XMFLOAT2 gateLocations[] = {{-27.0f, 90.0f}, {-7.6f, 380.0f}, {256.5f, 950.0f}};
+    for (const auto& gate : gateLocations)
+    {
+        // Keep the gates comparable in apparent size at the starting viewpoint.
+        const float scale = gate.y / gateLocations[0].y;
+        addBox(gate.x - 6.0f * scale, 6.0f * scale, gate.y, 1.4f * scale, 6.0f * scale, 2.0f * scale);
+        addBox(gate.x + 6.0f * scale, 6.0f * scale, gate.y, 1.4f * scale, 6.0f * scale, 2.0f * scale);
+        addBox(gate.x, 13.0f * scale, gate.y, 7.4f * scale, 1.0f * scale, 2.0f * scale);
+    }
+    mAtmosphereDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
+    mSubmeshes.push_back({start, static_cast<UINT>(indices.size()) - start, "terrain"});
+
+    start = static_cast<UINT>(indices.size());
+    addFace(XMVectorSet(0.0f, 0.0f, 550.0f, 0.0f),
+            XMVectorSet(0.0f, 0.0f, 620.0f, 0.0f), XMVectorSet(450.0f, 0.0f, 0.0f, 0.0f));
+    mAtmosphereDrawList.push_back(static_cast<UINT>(mSubmeshes.size()));
     mSubmeshes.push_back({start, 6, "terrain"});
 }
 
@@ -977,7 +1030,7 @@ bool DirectXApp::Initialize()
 
         D3D12_SHADER_RESOURCE_VIEW_DESC srvDesc = {};
         srvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+        srvDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
         srvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         srvDesc.Texture2D.MipLevels = 1;
 
@@ -1003,7 +1056,7 @@ bool DirectXApp::Initialize()
             return false;
         }
         CreateTextureFromPixels(albedoWidth, albedoHeight, albedoPixels.data(),
-                                albedoWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM, terrainMat.DiffuseTexture);
+                                albedoWidth * 4, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, terrainMat.DiffuseTexture);
 
         UINT normalWidth = 0;
         UINT normalHeight = 0;
@@ -1018,7 +1071,7 @@ bool DirectXApp::Initialize()
 
         D3D12_SHADER_RESOURCE_VIEW_DESC terrainSrvDesc = {};
         terrainSrvDesc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
-        terrainSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        terrainSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM_SRGB;
         terrainSrvDesc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
         terrainSrvDesc.Texture2D.MipLevels = 1;
 
@@ -1027,6 +1080,7 @@ bool DirectXApp::Initialize()
         device->CreateShaderResourceView(terrainMat.DiffuseTexture.Get(), &terrainSrvDesc, terrainSrvHandle);
 
         terrainSrvHandle.ptr += mCbvSrvUavDescriptorSize;
+        terrainSrvDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
         device->CreateShaderResourceView(mTerrainNormalTexture.Get(), &terrainSrvDesc, terrainSrvHandle);
 
         mMaterials.push_back(terrainMat);
@@ -1087,7 +1141,7 @@ bool DirectXApp::Initialize()
         static_cast<float>(mClientWidth) / static_cast<float>(mClientHeight), 0.1f, 1500.0f);
     XMStoreFloat4x4(&mProj, P);
 
-    SetScene(2);
+    SetScene(3);
 
     mTimer.Reset();
     return true;
@@ -1116,6 +1170,12 @@ void DirectXApp::SetScene(int scene)
         mEyePos = XMFLOAT3(0.0f, 200.0f, -700.0f);
         mYaw = XM_PIDIV2;
         mPitch = -0.10f;
+    }
+    else if (scene == 3)
+    {
+        mEyePos = XMFLOAT3(0.0f, 8.0f, 0.0f);
+        mYaw = XM_PIDIV2;
+        mPitch = 0.02f;
     }
     else
     {
@@ -1173,6 +1233,10 @@ void DirectXApp::UpdateTerrainDrawLists(const DirectX::BoundingFrustum& frustum)
         {
             mShadowDrawList.push_back(index);
         }
+    }
+    else if (mCurrentScene == 3)
+    {
+        mShadowDrawList = mAtmosphereDrawList;
     }
 }
 
@@ -1246,6 +1310,19 @@ void DirectXApp::OnKeyDown(WPARAM wParam)
         break;
     case VK_F5:
         mAnimateDemo = !mAnimateDemo;
+        break;
+    case VK_F11:
+        SetScene(3);
+        break;
+    case VK_F8:
+    case VK_F9:
+        mRayleighScale = 1.0f;
+        mMieCoefficient = wParam == VK_F8 ? 2e-6f : 0.0006f;
+        mRenderingSystem->ResetHistory();
+        break;
+    case VK_F10:
+        mAtmosphereOnObjects = !mAtmosphereOnObjects;
+        mRenderingSystem->ResetHistory();
         break;
     case VK_F6:
         SetScene(2);
@@ -1365,18 +1442,27 @@ void DirectXApp::CalculateFrameStats()
         }
         else
         {
-            windowText << (mCurrentScene == 1 ? L" | Sponza" : L" | TAA demo");
+            if (mCurrentScene == 1)
+                windowText << L" | Sponza";
+            else
+                windowText << (mCurrentScene == 2 ? L" | TAA demo" : L" | Atmosphere demo");
         }
 
-        if (mCurrentScene != 2)
+        if (mCurrentScene < 2)
             windowText << L" | 3:Material 4:Normals 5:Wire 8:Culling 9:LOD";
         windowText << L" | F1 TAA " << (mRenderingSystem->TaaEnabled ? L"ON" : L"OFF")
                    << L" | F2 Motion " << (mRenderingSystem->ShowMotion ? L"ON" : L"OFF")
                    << L" | F3 Reproject " << (mRenderingSystem->ReprojectionEnabled ? L"ON" : L"OFF")
                    << L" | F4 Clamp " << (mRenderingSystem->ClampEnabled ? L"ON" : L"OFF")
                    << L" | F5 Animate " << (mAnimateDemo ? L"ON" : L"OFF")
-                   << L" | F6 Demo | F7 Camera";
-        SetWindowTextW(window.GetHandle(), windowText.str().c_str());
+                   << L" | F6 TAA demo | F7 Camera | F11 Atmosphere";
+        std::wostringstream atmosphereText;
+        atmosphereText << L"Rayleigh " << mRayleighScale
+                       << L" | Mie " << mMieCoefficient * 1000.0f << L" /km"
+                       << L" | F8 Clean | F9 Haze | F10 Objects "
+                       << (mAtmosphereOnObjects ? L"ON" : L"OFF")
+                       << L" | [] Rayleigh | -+ Mie | IJKL Sun | ";
+        SetWindowTextW(window.GetHandle(), (atmosphereText.str() + windowText.str()).c_str());
 
         mFrameCount = 0;
         mTimeElapsed += 1.0f;
@@ -1387,6 +1473,29 @@ void DirectXApp::Update(const Timer& gt)
 {
     const float dt = gt.DeltaTime();
     const float speed = 50.0f;
+
+    const auto held = [](int key) { return (GetAsyncKeyState(key) & 0x8000) != 0; };
+    const int rayleighInput = held(VK_OEM_6) - held(VK_OEM_4);
+    const int mieInput = held(VK_OEM_PLUS) - held(VK_OEM_MINUS);
+    const int azimuthInput = held('L') - held('J');
+    const int elevationInput = held('I') - held('K');
+    if (rayleighInput || mieInput || azimuthInput || elevationInput)
+    {
+        mRayleighScale = std::clamp(mRayleighScale + rayleighInput * dt, 0.0f, 5.0f);
+        mMieCoefficient = std::clamp(mMieCoefficient + mieInput * 0.0005f * dt, 0.0f, 0.002f);
+        mSunAzimuth = XMScalarModAngle(mSunAzimuth + azimuthInput * dt);
+        mSunElevation = std::clamp(mSunElevation + elevationInput * dt, 0.02f, XM_PIDIV2 - 0.02f);
+        mRenderingSystem->ResetHistory();
+    }
+
+    const float horizontalSun = cosf(mSunElevation);
+    const XMFLOAT3 sunDirection(horizontalSun * cosf(mSunAzimuth), sinf(mSunElevation),
+                               horizontalSun * sinf(mSunAzimuth));
+    for (auto& light : mLights)
+    {
+        if (light.Type == LIGHT_DIRECTIONAL)
+            light.Direction = XMFLOAT3(-sunDirection.x, -sunDirection.y, -sunDirection.z);
+    }
 
     XMFLOAT3 forward =
     {
@@ -1456,6 +1565,10 @@ void DirectXApp::Update(const Timer& gt)
     XMStoreFloat4x4(&camConstants.mInvViewProj, XMMatrixTranspose(invViewProj));
     camConstants.mCameraPos = mEyePos;
     camConstants.mScreenSize = XMFLOAT2(static_cast<float>(mClientWidth), static_cast<float>(mClientHeight));
+    camConstants.mSunDirection = sunDirection;
+    camConstants.mRayleighScale = mRayleighScale;
+    camConstants.mMieCoefficient = mMieCoefficient;
+    camConstants.mAtmosphereOnObjects = mAtmosphereOnObjects ? 1u : 0u;
     mCameraCB->CopyData(0, camConstants);
 
     if (mAnimateTextures)
@@ -1499,6 +1612,10 @@ void DirectXApp::Update(const Timer& gt)
             objConstants.mDemoColor = XMFLOAT4(0.9f, 0.92f, 0.96f, 1.0f);
         if (moving)
             objConstants.mDemoColor = XMFLOAT4(0.98f, 0.38f, 0.08f, 1.0f);
+        if (i == mAtmosphereDrawList.front())
+            objConstants.mDemoColor = XMFLOAT4(0.46f, 0.19f, 0.10f, 1.0f);
+        if (i == mAtmosphereDrawList.back())
+            objConstants.mDemoColor = XMFLOAT4(0.22f, 0.24f, 0.27f, 1.0f);
         mObjectCB->CopyData(i, objConstants);
     }
 
@@ -1535,7 +1652,10 @@ void DirectXApp::Draw(const Timer& gt)
     {
         geometryPSO = mWireframeMode ? mWireframePSO.Get() : mPSO.Get();
         geometryRootSignature = mRootSignature.Get();
-        drawList = mCurrentScene == 1 ? &mSponzaDrawList : &mTaaDemoDrawList;
+        if (mCurrentScene == 3)
+            drawList = &mAtmosphereDrawList;
+        else
+            drawList = mCurrentScene == 1 ? &mSponzaDrawList : &mTaaDemoDrawList;
     }
 
     mRenderingSystem->GeometryPass(
@@ -1956,7 +2076,7 @@ void DirectXApp::CreateTextureFromTGA(
         static_cast<UINT>(image.height),
         image.data.data(),
         static_cast<UINT>(image.width) * 4,
-        DXGI_FORMAT_B8G8R8A8_UNORM,
+        DXGI_FORMAT_B8G8R8A8_UNORM_SRGB,
         texture);
 }
 
@@ -1975,7 +2095,7 @@ void DirectXApp::CreateColorTexture(
     texDesc.Height = 1;
     texDesc.DepthOrArraySize = 1;
     texDesc.MipLevels = 1;
-    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    texDesc.Format = DXGI_FORMAT_B8G8R8A8_UNORM_SRGB;
     texDesc.SampleDesc.Count = 1;
     texDesc.Layout = D3D12_TEXTURE_LAYOUT_UNKNOWN;
 

@@ -1,3 +1,5 @@
+#include "atmosphere.hlsli"
+
 Texture2D gAlbedoMap : register(t0);
 Texture2D gNormalMap : register(t1);
 Texture2D gDepthMap : register(t2);
@@ -26,6 +28,11 @@ cbuffer cbCamera : register(b1)
     float padding1;
     float2 mScreenSize;
     float2 padding2;
+    float3 gSunDirection;
+    float gRayleighScale;
+    float gMieCoefficient;
+    uint gAtmosphereOnObjects;
+    float2 gAtmospherePadding;
 };
 
 cbuffer cbShadow : register(b2)
@@ -66,9 +73,8 @@ float3 ReconstructWorldPos(float2 texCoord, float depth, float4x4 invViewProj)
 // Выбор каскада по линеаризованной глубине + PCF 3x3 через SampleCmp.
 float ComputeShadowFactor(float3 worldPos, float3 normalW, float depth)
 {
-    // Линеаризация глубины (near/far должны совпадать с CPU: 0.1 / 200).
     const float nearZ = 0.1f;
-    const float farZ = 200.0f;
+    const float farZ = gCascadeSplits.z;
     float viewDepth = nearZ * farZ / (farZ - depth * (farZ - nearZ));
 
     int cascadeIndex = kNumCascades - 1;
@@ -127,14 +133,25 @@ float4 PS(PSInput pin) : SV_Target
 {
     float4 albedo = gAlbedoMap.Sample(gSampler, pin.TexC);
     float3 normal = normalize(gNormalMap.Sample(gSampler, pin.TexC).xyz);
-    float depth = gDepthMap.Sample(gSampler, pin.TexC).r;
-
-    if (depth > 0.99999f)
-    {
-        return float4(0.0f, 0.0f, 0.0f, 0.0f);
-    }
-
+    float depth = gDepthMap.Load(int3(int2(pin.PosH.xy), 0)).r;
     float3 worldPos = ReconstructWorldPos(pin.TexC, depth, mInvViewProj);
+    // Geometry and scattering distances both use metres.
+    float3 viewSegment = worldPos - mCameraPos;
+    float viewDistance = length(viewSegment);
+    float3 viewDirection = viewSegment / max(viewDistance, 1e-5f);
+
+    Atmosphere medium;
+    medium.Rayleigh = float3(6.95e-6f, 1.18e-5f, 2.44e-5f) * gRayleighScale;
+    medium.Mie = gMieCoefficient;
+    medium.SunDirection = gSunDirection;
+    medium.SunIntensity = 18.0f;
+
+    if (depth >= 1.0f)
+    {
+        if (gLightType == LIGHT_AMBIENT)
+            return float4(AtmosphereSky(medium, viewDirection), 0.0f);
+        return 0.0f;
+    }
     float3 result = float3(0.0f, 0.0f, 0.0f);
 
     if (gLightType == LIGHT_AMBIENT)
@@ -148,6 +165,8 @@ float4 PS(PSInput pin) : SV_Target
         result = diff * gLightColor * gLightIntensity * albedo.rgb;
         // Каскадные тени с PCF только для направленного света.
         result *= ComputeShadowFactor(worldPos, normal, depth);
+        if (gAtmosphereOnObjects)
+            result *= SunIrradiance(medium) / medium.SunIntensity;
     }
     else if (gLightType == LIGHT_POINT)
     {
@@ -176,6 +195,14 @@ float4 PS(PSInput pin) : SV_Target
             float diff = max(dot(normal, lightDir), 0.0f);
             result = diff * gLightColor * gLightIntensity * albedo.rgb * attenuation * spotFactor;
         }
+    }
+
+    if (gAtmosphereOnObjects)
+    {
+        result *= AtmosphereTransmittance(medium, viewDistance);
+        // Add medium radiance once in the ambient draw of the additive lighting pass.
+        if (gLightType == LIGHT_AMBIENT)
+            result += SurfaceInScattering(medium, dot(viewDirection, medium.SunDirection), viewDistance);
     }
 
     return float4(result, 0.0f);

@@ -99,6 +99,8 @@ private:
     void BuildTaaDemo(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices);
 
     std::vector<uint32_t> mTaaDemoDrawList;
+    void BuildAtmosphereDemo(std::vector<Vertex>& vertices, std::vector<uint32_t>& indices);
+    std::vector<uint32_t> mAtmosphereDrawList;
     XMFLOAT4X4 mPreviousViewProj = MathHelper::Identity4x4();
     UINT mJitterFrame = 0;
     bool mPreviousFrameValid = false;
@@ -114,6 +116,12 @@ private:
     void CreateShadowResources();
     void UpdateCascades();
     void RenderShadowMaps();
+    float mRayleighScale = 1.0f;
+    float mMieCoefficient = 2e-6f;
+    float mSunAzimuth = DirectX::XM_PIDIV2;
+    float mSunElevation = DirectX::XM_PI / 9.0f;
+    bool mAtmosphereOnObjects = true;
+
     bool GetDirectionalLightDir(DirectX::XMFLOAT3& outDir) const;
 
     DirectXApp* dxApp = nullptr;
