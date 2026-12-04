@@ -1,0 +1,19 @@
+{
+  "generator": "tools/generate_valley_terrain.py",
+  "seed": 73,
+  "resolution": 1025,
+  "worldSize": 512.0,
+  "minHeight": 0,
+  "maxHeight": 105.0,
+  "normalSpace": "world Y-up",
+  "lowColor": [
+    65,
+    103,
+    53
+  ],
+  "highColor": [
+    133,
+    119,
+    96
+  ]
+}
